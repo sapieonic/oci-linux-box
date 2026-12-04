@@ -1,0 +1,108 @@
+# Form shown by OCI Resource Manager when someone creates a stack from this zip.
+title: "Team Ubuntu desktop (Always Free)"
+description: "Ubuntu 24.04 GNOME desktop on an Ampere A1 VM with Chrome, Claude Desktop, VLC, Python 3.12, Node 24 and LibreOffice. Reach it with Remote Desktop over an SSH tunnel."
+schemaVersion: 1.1.0
+version: "20261204"
+locale: "en"
+
+variableGroups:
+  - title: "Hidden"
+    visible: false
+    variables:
+      - tenancy_ocid
+      - region
+
+  - title: "Where and how to connect"
+    variables:
+      - compartment_ocid
+      - ssh_public_key
+      - allowed_ssh_cidr
+
+  - title: "Machine size (defaults use the full Always Free allowance)"
+    variables:
+      - instance_name
+      - ocpus
+      - memory_in_gbs
+      - boot_volume_size_gbs
+      - availability_domain_index
+
+  - title: "Software"
+    variables:
+      - timezone
+      - install_libreoffice
+      - extra_packages
+
+  - title: "Cost guard"
+    variables:
+      - budget_alert_email
+      - budget_amount
+
+variables:
+  compartment_ocid:
+    type: oci:identity:compartment:id
+    title: "Compartment"
+    required: true
+
+  ssh_public_key:
+    type: oci:core:ssh:publickey
+    title: "SSH public key"
+    description: "Paste your public key or upload the .pub file."
+    required: true
+
+  allowed_ssh_cidr:
+    type: string
+    title: "Allowed SSH source"
+    description: "0.0.0.0/0 allows any IP (key login only). Use your own IP as x.x.x.x/32 to lock it down."
+    required: true
+
+  instance_name:
+    type: string
+    title: "VM name"
+
+  ocpus:
+    type: integer
+    title: "OCPUs"
+    minimum: 1
+    maximum: 4
+
+  memory_in_gbs:
+    type: integer
+    title: "Memory (GB)"
+    minimum: 6
+    maximum: 24
+
+  boot_volume_size_gbs:
+    type: integer
+    title: "Disk size (GB)"
+    minimum: 50
+    maximum: 200
+
+  availability_domain_index:
+    type: enum
+    title: "Availability domain"
+    description: "Try another one if you get 'Out of host capacity'. Regions with one AD ignore this."
+    enum:
+      - 0
+      - 1
+      - 2
+
+  timezone:
+    type: string
+    title: "Time zone"
+
+  install_libreoffice:
+    type: boolean
+    title: "Install LibreOffice"
+
+  extra_packages:
+    type: string
+    title: "Extra Ubuntu packages (space separated)"
+
+  budget_alert_email:
+    type: string
+    title: "Email for spend alerts"
+    description: "Recommended. Leave empty to skip."
+
+  budget_amount:
+    type: number
+    title: "Alert when monthly spend reaches"

@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars and fill in. Only needed when running Terraform on your laptop;
+# OCI Resource Manager asks for these in a form instead.
+
+tenancy_ocid   = "ocid1.tenancy.oc1..aaaa..."
+region         = "ap-mumbai-1" # your home region
+ssh_public_key = "ssh-ed25519 AAAA... you@laptop"
+
+# Optional
+# allowed_ssh_cidr   = "203.0.113.10/32"
+# budget_alert_email = "you@example.com"
+# extra_packages     = "gimp filezilla"

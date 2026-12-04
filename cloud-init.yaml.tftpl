@@ -1,0 +1,17 @@
+#cloud-config
+timezone: ${timezone}
+ssh_pwauth: false
+
+write_files:
+  - path: /etc/desktop-setup.env
+    permissions: "0644"
+    content: |
+      INSTALL_LIBREOFFICE="${install_libreoffice}"
+      EXTRA_PACKAGES="${extra_packages}"
+  - path: /usr/local/sbin/setup-desktop.sh
+    permissions: "0755"
+    encoding: b64
+    content: ${setup_script_b64}
+
+runcmd:
+  - [bash, -c, "/usr/local/sbin/setup-desktop.sh >> /var/log/desktop-setup.log 2>&1"]

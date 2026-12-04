@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# box: create and use your free OCI Linux desktop with the OCI CLI.
+#
+#   ./box up        create or update the desktop (OCI Resource Manager runs the Terraform)
+#   ./box connect   wait for setup, set your password once, open the tunnel and Remote Desktop
+#   ./box status    VM state and setup progress
+#   ./box ssh       shell on the desktop
+#   ./box down      delete the desktop, its disk and network
+#   ./box zip       build oci-desktop.zip for uploading in the OCI console instead
+#
+# Needs: oci (configured), jq, ssh, and zip or python3. Works with bash 3.2 (macOS).
+
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")" && pwd)
+STACK_NAME=${BOX_STACK_NAME:-oci-linux-box}
+INSTANCE_NAME=${BOX_INSTANCE_NAME:-team-desktop}
+STATE_DIR=${BOX_HOME:-$HOME/.oci-linux-box}
+DEFAULT_SSH_KEY=$HOME/.ssh/oci-linux-box
+RDP_PORT=${BOX_RDP_PORT:-13389}
+OCI_CONFIG=${OCI_CLI_CONFIG_FILE:-$HOME/.oci/config}
+OCI_PROFILE=${OCI_CLI_PROFILE:-DEFAULT}
+STACK_FILES="*.tf cloud-init.yaml.tftpl schema.yaml scripts"
+
+# ------------------------------------------------------------------ helpers
+
+log() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
+warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
+die() {
+  printf '\033[1;31mxx\033[0m %s\n' "$*" >&2
+  exit 1
+}
+
+need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is not installed. $2"; }
+
+# Read a key from the active profile in ~/.oci/config.
+config_value() {
+  awk -v want="[$OCI_PROFILE]" -v key="$1" '
+    /^[ \t]*\[/ { gsub(/[ \t\r]/, ""); in_profile = ($0 == want); next }
+    in_profile {
+      k = $0; sub(/=.*/, "", k); gsub(/[ \t]/, "", k)
+      if (k == key) { v = $0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t\r]+$/, "", v); print v; exit }
+    }' "$OCI_CONFIG"
+}
+
+# All OCI calls go to the home region: Always Free resources only exist there.
+ocx() { oci --region "$HOME_REGION" "$@"; }
+
+# List results come back as .data[] or .data.items[] depending on the command.
+items() { jq -c '(.data // []) | if type == "object" then (.items // []) else . end'; }
+
+init_context() {
+  need oci "Install it: https://docs.oracle.com/iaas/Content/API/SDKDocs/cliinstall.htm"
+  need jq "Install it: https://jqlang.org/download/"
+  need ssh "Install an OpenSSH client."
+  [ -f "$OCI_CONFIG" ] || die "No OCI CLI config at $OCI_CONFIG. Run 'oci setup config' (or 'oci session authenticate') first."
+
+  TENANCY=$(config_value tenancy)
+  [ -n "$TENANCY" ] || die "No 'tenancy' in profile [$OCI_PROFILE] of $OCI_CONFIG."
+  COMPARTMENT=${BOX_COMPARTMENT_OCID:-$TENANCY}
+
+  # Profiles made by 'oci session authenticate' need security-token auth.
+  if [ -z "${OCI_CLI_AUTH:-}" ] && [ -n "$(config_value security_token_file)" ]; then
+    export OCI_CLI_AUTH=security_token
+  fi
+
+  mkdir -p "$STATE_DIR"
+  local cache="$STATE_DIR/home-region"
+  if [ -f "$cache" ] && [ "$(cut -d' ' -f1 "$cache")" = "$TENANCY" ]; then
+    HOME_REGION=$(cut -d' ' -f2 "$cache")
+  else
+    HOME_REGION=$(oci iam region-subscription list --tenancy-id "$TENANCY" |
+      jq -r '[.data[] | select(.["is-home-region"])][0]["region-name"] // empty') ||
+      die "Can't reach OCI with profile [$OCI_PROFILE]. Check that 'oci iam region list' works."
+    [ -n "$HOME_REGION" ] || die "Couldn't find your home region."
+    echo "$TENANCY $HOME_REGION" >"$cache"
+  fi
+}
+
+ssh_key() {
+  if [ -f "$STATE_DIR/ssh-key" ]; then cat "$STATE_DIR/ssh-key"; else echo "$DEFAULT_SSH_KEY"; fi
+}
+
+ssh_opts() {
+  SSH_OPTS=(-i "$(ssh_key)" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
+    -o "UserKnownHostsFile=$STATE_DIR/known_hosts" -o ServerAliveInterval=30 -o ConnectTimeout=10
+    -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$STATE_DIR/cm-%C")
+}
+
+# "<id> <state>" of the desktop VM (ignoring terminated ones), or nothing.
+find_instance() {
+  ocx compute instance list -c "$COMPARTMENT" --display-name "$INSTANCE_NAME" --all | items |
+    jq -r '[.[] | select(.["lifecycle-state"] != "TERMINATED")][0] // empty | "\(.id) \(.["lifecycle-state"])"'
+}
+
+ip_of() { ocx compute instance list-vnics --instance-id "$1" | items | jq -r '.[0]["public-ip"] // empty'; }
+
+# Public IP of the running desktop, or nothing.
+instance_ip() {
+  local found
+  found=$(find_instance)
+  case $found in *" RUNNING") ip_of "${found%% *}" ;; esac
+}
+
+require_ip() {
+  IP=$(instance_ip)
+  [ -n "$IP" ] || die "No running desktop named '$INSTANCE_NAME'. Run './box up' first (or start it in the console)."
+}
+
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+find_stack() {
+  ocx resource-manager stack list -c "$COMPARTMENT" --display-name "$STACK_NAME" \
+    --lifecycle-state ACTIVE --all | items | jq -r '.[0].id // empty'
+}
+
+# Zip the Terraform stack into $1.
+build_zip() {
+  rm -f "$1"
+  # shellcheck disable=SC2086 # STACK_FILES is a word/glob list on purpose
+  if command -v zip >/dev/null 2>&1; then
+    (cd "$ROOT" && zip -q -X -r "$1" $STACK_FILES)
+  else
+    need python3 "Install zip or python3."
+    (cd "$ROOT" && python3 -m zipfile -c "$1" $STACK_FILES)
+  fi
+}
+
+# Run an apply or destroy job and wait for it. Prints the job id, returns 1 if it failed.
+run_job() {
+  local kind=$1 stack_id=$2 out state id
+  out=$(ocx resource-manager job "create-$kind-job" --stack-id "$stack_id" \
+    --execution-plan-strategy AUTO_APPROVED \
+    --wait-for-state SUCCEEDED --wait-for-state FAILED --wait-for-state CANCELED \
+    --max-wait-seconds 3600 --wait-interval-seconds 15) || true
+  [ -n "$out" ] || die "Couldn't start the $kind job. See the OCI error above."
+  id=$(jq -r '.data.id' <<<"$out")
+  state=$(jq -r '.data["lifecycle-state"]' <<<"$out")
+  echo "$id"
+  [ "$state" = SUCCEEDED ]
+}
+
+job_log() { ocx resource-manager job get-job-logs-content --job-id "$1" | jq -r '.data'; }
+
+# ------------------------------------------------------------------ commands
+
+cmd_up() {
+  local email=${BOX_EMAIL:-} lock_ip=false keep_trying=false key=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --email) email=$2; shift 2 ;;
+      --ssh-key) key=$2; shift 2 ;;
+      --lock-ip) lock_ip=true; shift ;;
+      --keep-trying) keep_trying=true; shift ;;
+      *) die "Unknown option for 'up': $1" ;;
+    esac
+  done
+
+  init_context
+  log "Tenancy home region: $HOME_REGION"
+
+  # SSH key: yours if given, otherwise a dedicated one made for this box.
+  if [ -n "$key" ]; then
+    key=${key%.pub}
+    [ -f "$key" ] && [ -f "$key.pub" ] || die "Need both $key and $key.pub."
+  else
+    key=$(ssh_key)
+    if [ ! -f "$key.pub" ]; then
+      log "Creating SSH key $key (no passphrase; use --ssh-key to use your own)"
+      mkdir -p "$(dirname "$key")"
+      ssh-keygen -q -t ed25519 -N "" -C oci-linux-box -f "$key"
+    fi
+  fi
+  echo "$key" >"$STATE_DIR/ssh-key"
+
+  # Spend alerts go to your OCI user's email unless you pass --email.
+  local user
+  user=$(config_value user)
+  if [ -z "$email" ] && [ -n "$user" ]; then
+    email=$(ocx iam user get --user-id "$user" 2>/dev/null | jq -r '.data.email // empty' || true)
+  fi
+  if [ -n "$email" ]; then log "Spend alerts go to $email"; else warn "No email found: spend alerts are off. Pass --email you@example.com to turn them on."; fi
+
+  local cidr=0.0.0.0/0
+  if [ "$lock_ip" = true ]; then
+    cidr="$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')/32" || die "Couldn't detect your public IP."
+    log "SSH will only accept connections from $cidr (run './box up --lock-ip' again if your IP changes)"
+  fi
+
+  local tf_version zip ad_count stack_id job_id
+  tf_version=$(ocx resource-manager stack list-terraform-versions -c "$COMPARTMENT" --all | items |
+    jq -r '.[].name' | sort -V | tail -n1)
+  [ -n "$tf_version" ] || die "Couldn't read the Terraform versions Resource Manager supports."
+  zip="$STATE_DIR/stack.zip"
+  build_zip "$zip"
+  ad_count=$(ocx iam availability-domain list -c "$TENANCY" | items | jq 'length')
+  [ "${ad_count:-0}" -gt 0 ] || die "Couldn't list availability domains in $HOME_REGION."
+
+  local base_vars
+  base_vars=$(jq -nc \
+    --arg tenancy "$TENANCY" --arg region "$HOME_REGION" --arg compartment "$COMPARTMENT" \
+    --arg key "$(cat "$key.pub")" --arg cidr "$cidr" --arg name "$INSTANCE_NAME" --arg email "$email" \
+    --arg tz "${BOX_TIMEZONE:-}" --arg extra "${BOX_EXTRA_PACKAGES:-}" --arg office "${BOX_INSTALL_LIBREOFFICE:-}" \
+    '{tenancy_ocid: $tenancy, region: $region, compartment_ocid: $compartment,
+      ssh_public_key: $key, allowed_ssh_cidr: $cidr, instance_name: $name, budget_alert_email: $email,
+      timezone: $tz, extra_packages: $extra, install_libreoffice: $office}
+     | with_entries(select(.value != ""))')
+  stack_id=$(find_stack)
+
+  while true; do
+    local ad=0
+    while [ "$ad" -lt "$ad_count" ]; do
+      local vars
+      vars=$(jq -c --arg ad "$ad" '. + {availability_domain_index: $ad}' <<<"$base_vars")
+
+      if [ -z "$stack_id" ]; then
+        log "Creating Resource Manager stack '$STACK_NAME' (Terraform $tf_version)"
+        stack_id=$(ocx resource-manager stack create -c "$COMPARTMENT" --display-name "$STACK_NAME" \
+          --description "Free Ubuntu desktop, managed by ./box" --terraform-version "$tf_version" \
+          --config-source "$zip" --variables "$vars" --wait-for-state ACTIVE | jq -r '.data.id')
+      else
+        log "Updating stack '$STACK_NAME'"
+        ocx resource-manager stack update --stack-id "$stack_id" --config-source "$zip" \
+          --variables "$vars" --force --wait-for-state ACTIVE >/dev/null
+      fi
+
+      log "Applying in availability domain $((ad + 1)) of $ad_count (2-3 minutes)..."
+      if job_id=$(run_job apply "$stack_id"); then
+        require_ip
+        log "Desktop is up at $IP. First-boot setup takes 15-25 minutes."
+        log "Next: ./box connect"
+        return 0
+      fi
+      [ -n "$job_id" ] || exit 1
+
+      if job_log "$job_id" | grep -qi 'out of host capacity'; then
+        warn "Oracle has no free ARM capacity in availability domain $((ad + 1)) right now."
+        ad=$((ad + 1))
+        continue
+      fi
+      job_log "$job_id" | tail -n 30 >&2
+      die "Apply failed (job $job_id). Full log: oci resource-manager job get-job-logs-content --job-id $job_id"
+    done
+
+    [ "$keep_trying" = true ] ||
+      die "No free capacity anywhere in $HOME_REGION right now. Try again later, or run './box up --keep-trying' to retry every 10 minutes."
+    log "All availability domains are full. Retrying in 10 minutes (Ctrl+C to stop)..."
+    sleep 600
+  done
+}
+
+cmd_connect() {
+  init_context
+  require_ip
+  ssh_opts
+  [ -f "$(ssh_key)" ] || die "SSH key $(ssh_key) not found. Use './box up --ssh-key <key>' to point at the right one."
+
+  log "Waiting for SSH on $IP..."
+  local tries=0
+  until ssh "${SSH_OPTS[@]}" "ubuntu@$IP" true 2>/dev/null; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 60 ] || die "SSH to $IP isn't answering. If you used --lock-ip, your IP may have changed: run './box up --lock-ip'."
+    sleep 5
+  done
+
+  if ! ssh "${SSH_OPTS[@]}" "ubuntu@$IP" test -f /var/lib/desktop-setup/status; then
+    log "Desktop is still being set up. Showing progress; this continues by itself when done."
+    ssh "${SSH_OPTS[@]}" "ubuntu@$IP" '
+      sudo tail -n 15 -F /var/log/desktop-setup.log 2>/dev/null & t=$!
+      until [ -f /var/lib/desktop-setup/status ]; do sleep 5; done
+      sleep 1; kill $t'
+  fi
+  log "$(ssh "${SSH_OPTS[@]}" "ubuntu@$IP" cat /var/lib/desktop-setup/status)"
+
+  if [ "$(ssh "${SSH_OPTS[@]}" "ubuntu@$IP" sudo passwd -S ubuntu | awk '{print $2}')" != P ]; then
+    log "Set the password you will type in Remote Desktop (user: ubuntu)"
+    ssh -t "${SSH_OPTS[@]}" "ubuntu@$IP" sudo passwd ubuntu
+  fi
+
+  port_open "$RDP_PORT" && die "Port $RDP_PORT is already in use on this computer. Close the other tunnel, or set BOX_RDP_PORT to another port."
+
+  ssh -N -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none "${SSH_OPTS[@]}" -L "$RDP_PORT:localhost:3389" "ubuntu@$IP" &
+  TUNNEL_PID=$!
+  trap 'kill "$TUNNEL_PID" 2>/dev/null || true' EXIT INT TERM
+  tries=0
+  until port_open "$RDP_PORT"; do
+    kill -0 "$TUNNEL_PID" 2>/dev/null || die "The SSH tunnel didn't start."
+    tries=$((tries + 1))
+    [ "$tries" -lt 30 ] || die "The SSH tunnel didn't open port $RDP_PORT."
+    sleep 0.5
+  done
+
+  local rdp="$STATE_DIR/desktop.rdp"
+  printf 'full address:s:localhost:%s\r\nusername:s:ubuntu\r\nscreen mode id:i:1\r\n' "$RDP_PORT" >"$rdp"
+  log "Tunnel open. Remote Desktop: localhost:$RDP_PORT, user ubuntu"
+  case "$(uname -s)" in
+    Darwin) open "$rdp" 2>/dev/null || warn "Install 'Windows App' from the App Store, then open $rdp" ;;
+    Linux) xdg-open "$rdp" >/dev/null 2>&1 || warn "Open Remmina and connect to localhost:$RDP_PORT" ;;
+    MINGW* | MSYS* | CYGWIN*) mstsc "$(cygpath -w "$rdp")" & ;;
+  esac
+  log "Keep this window open while you use the desktop. Press Ctrl+C to disconnect."
+  wait "$TUNNEL_PID" || true
+}
+
+cmd_status() {
+  init_context
+  local found
+  found=$(find_instance)
+  [ -n "$found" ] || { log "VM '$INSTANCE_NAME': not created yet. Run './box up'."; return 0; }
+  log "VM '$INSTANCE_NAME': ${found#* }"
+  case $found in *" RUNNING") ;; *) return 0 ;; esac
+  IP=$(ip_of "${found%% *}")
+  ssh_opts
+  log "Public IP: $IP"
+  ssh "${SSH_OPTS[@]}" "ubuntu@$IP" '
+    if [ -f /var/lib/desktop-setup/status ]; then cat /var/lib/desktop-setup/status
+    else echo "Setup still running. Latest:"; sudo tail -n 5 /var/log/desktop-setup.log; fi' ||
+    warn "Couldn't SSH in (the VM may still be booting)."
+}
+
+cmd_ssh() {
+  init_context
+  require_ip
+  ssh_opts
+  exec ssh "${SSH_OPTS[@]}" "ubuntu@$IP" "$@"
+}
+
+cmd_down() {
+  local yes=false
+  [ "${1:-}" = "--yes" ] && yes=true
+  init_context
+  local stack_id job_id
+  stack_id=$(find_stack)
+  [ -n "$stack_id" ] || die "No stack named '$STACK_NAME' in $HOME_REGION. Nothing to delete."
+
+  if [ "$yes" != true ]; then
+    warn "This permanently deletes the VM '$INSTANCE_NAME', its disk (everything saved on the desktop) and its network."
+    printf 'Type the VM name to confirm: ' >&2
+    local answer
+    read -r answer
+    [ "$answer" = "$INSTANCE_NAME" ] || die "Cancelled."
+  fi
+
+  log "Destroying (2-3 minutes)..."
+  job_id=$(run_job destroy "$stack_id") || {
+    [ -n "$job_id" ] || exit 1
+    job_log "$job_id" | tail -n 30 >&2
+    die "Destroy failed (job $job_id). The stack is kept so you can retry."
+  }
+  ocx resource-manager stack delete --stack-id "$stack_id" --force --wait-for-state DELETED >/dev/null
+  rm -f "$STATE_DIR/known_hosts" "$STATE_DIR/desktop.rdp" "$STATE_DIR"/cm-*
+  log "Deleted. Your SSH key $(ssh_key) is kept."
+}
+
+usage() {
+  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<'EOF'
+
+Options for 'up':
+  --email you@example.com   where spend alerts go (default: your OCI user's email)
+  --lock-ip                 only accept SSH from your current public IP
+  --keep-trying             if Oracle has no free capacity, retry every 10 minutes
+  --ssh-key ~/.ssh/id_ed25519   use your own key (default: a new ~/.ssh/oci-linux-box)
+
+Environment: OCI_CLI_PROFILE, BOX_COMPARTMENT_OCID, BOX_INSTANCE_NAME, BOX_RDP_PORT,
+             BOX_TIMEZONE, BOX_EXTRA_PACKAGES, BOX_INSTALL_LIBREOFFICE=false
+EOF
+}
+
+case "${1:-}" in
+  up) shift; cmd_up "$@" ;;
+  connect) shift; cmd_connect "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  ssh) shift; cmd_ssh "$@" ;;
+  down) shift; cmd_down "$@" ;;
+  zip) build_zip "$ROOT/oci-desktop.zip" && log "Built $ROOT/oci-desktop.zip" ;;
+  -h | --help | help | "") usage ;;
+  *) usage; exit 1 ;;
+esac
