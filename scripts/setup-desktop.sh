@@ -118,17 +118,16 @@ polkit.addRule(function (action, subject) {
 });
 EOF
 
-  # Automatic updates must never restart the remote desktop service: a restart makes it forget
-  # the running desktop session, and you can't get back to it until the machine reboots.
+  # Library updates (libssl, perl, ...) arrive almost daily, and after each one needrestart
+  # restarts every service using that library. Restarting the remote desktop service makes it
+  # forget the open desktop session, so keep needrestart away from it. Updates to the remote
+  # desktop packages themselves still install automatically; those are rare, and if one cuts
+  # the session off, 'box reset' recovers it without a reboot.
   mkdir -p /etc/needrestart/conf.d
   cat >/etc/needrestart/conf.d/50-remote-desktop.conf <<'EOF'
 # Restarting these ends or orphans the open desktop session.
 $nrconf{override_rc}{qr(^xrdp)} = 0;
 $nrconf{override_rc}{qr(^gnome-remote-desktop)} = 0;
-EOF
-  cat >/etc/apt/apt.conf.d/51-remote-desktop-updates <<'EOF'
-// Upgrading these restarts them and ends the desktop session, so they are upgraded by hand.
-Unattended-Upgrade::Package-Blacklist { "xrdp"; "xorgxrdp"; "gnome-remote-desktop"; };
 EOF
 
   if [ "$RDP_SERVER" = gnome ]; then configure_gnome_rdp; else configure_xrdp; fi
@@ -187,10 +186,13 @@ read -rsp "New desktop password for 'ubuntu': " pw; echo
 read -rsp "Type it again: " pw2; echo
 [ "$pw" = "$pw2" ] || { echo "The passwords don't match."; exit 1; }
 [ "${#pw}" -ge 8 ] || { echo "Use at least 8 characters."; exit 1; }
+# The password goes in on stdin (echo/printf are shell builtins), never on a command line
+# where other processes could read it.
 echo "ubuntu:$pw" | chpasswd
 # GNOME Remote Desktop asks for its own login before the Ubuntu login screen; keep both the same.
+# Given only the username, grdctl reads the password from stdin.
 if [ "$(cat /var/lib/desktop-setup/rdp-server 2>/dev/null)" = gnome ]; then
-  grdctl --system rdp set-credentials ubuntu "$pw"
+  printf '%s\n' "$pw" | grdctl --system rdp set-credentials ubuntu
 fi
 touch /var/lib/desktop-setup/password-set
 echo "Done. Log in to Remote Desktop as 'ubuntu' with this password."

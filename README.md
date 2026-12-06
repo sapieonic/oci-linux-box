@@ -122,10 +122,11 @@ being created again. Use `./box plan` to preview changes to that desktop.
   (Cowork needs virtualization that this VM doesn't have). Chat and Claude Code work.
 - **Video** plays over Remote Desktop but isn't smooth. It's fine for short clips, not
   for watching films.
-- **Updates.** Security updates install automatically, except for the remote desktop
-  service (xrdp, or GNOME Remote Desktop on 25.10+): upgrading or restarting it would cut you
-  off from your open session, so it is never touched automatically. Update it, Chrome,
-  Claude Desktop and Node with `sudo apt update && sudo apt upgrade`, then `./box reset`.
+- **Updates.** Security updates install automatically, including for the remote desktop
+  service. Library updates no longer restart that service, which is what used to cut you off
+  from your open session. A rare update to the remote desktop package itself still restarts
+  it; if you then can't get back in, run `./box reset`. Chrome, Claude Desktop and Node update
+  with everything else, or by hand with `sudo apt update && sudo apt upgrade`.
 - **Desktops made before 6 December 2026** can lose their session after automatic updates and
   need a reboot to reconnect. Run `./box update` once to fix that.
 - **Changing the password.** Run `sudo set-desktop-password` on the desktop (`./box ssh`).
