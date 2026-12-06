@@ -79,6 +79,17 @@ variable "availability_domain_index" {
 
 # ---- Software ----
 
+variable "ubuntu_version" {
+  description = "Ubuntu release, e.g. \"24.04\", or \"latest\" for the newest one OCI offers for Ampere A1. Only applies when the VM is created."
+  type        = string
+  default     = "latest"
+
+  validation {
+    condition     = can(regex("^(latest|[0-9]{2}\\.[0-9]{2})$", var.ubuntu_version))
+    error_message = "Use \"latest\" or a release like \"24.04\"."
+  }
+}
+
 variable "timezone" {
   description = "Time zone for the desktop."
   type        = string

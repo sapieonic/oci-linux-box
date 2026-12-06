@@ -2,10 +2,13 @@
 # box: create and use your free OCI Linux desktop with the OCI CLI.
 #
 #   ./box up        create or update the desktop (OCI Resource Manager runs the Terraform)
+#   ./box plan      preview what 'up' would change on your desktop, without changing it
 #   ./box connect   wait for setup, set your password once, open the tunnel and Remote Desktop
 #   ./box status    VM state and setup progress
 #   ./box ssh       shell on the desktop
 #   ./box down      delete the desktop, its disk and network
+#   ./box reset     close a stuck desktop session without rebooting
+#   ./box update    re-run the latest setup script on an existing desktop
 #   ./box zip       build oci-desktop.zip for uploading in the OCI console instead
 #
 # Needs: oci (configured), jq, ssh, and zip or python3. Works with bash 3.2 (macOS).
@@ -126,11 +129,12 @@ build_zip() {
   fi
 }
 
-# Run an apply or destroy job and wait for it. Prints the job id, returns 1 if it failed.
+# Run a plan, apply or destroy job and wait for it. Prints the job id, returns 1 if it failed.
 run_job() {
-  local kind=$1 stack_id=$2 out state id
-  out=$(ocx resource-manager job "create-$kind-job" --stack-id "$stack_id" \
-    --execution-plan-strategy AUTO_APPROVED \
+  local kind=$1 stack_id=$2 out state id approve=()
+  [ "$kind" = plan ] || approve=(--execution-plan-strategy AUTO_APPROVED)
+  # ${approve[@]+...} keeps bash 3.2 happy with an empty array under set -u.
+  out=$(ocx resource-manager job "create-$kind-job" --stack-id "$stack_id" ${approve[@]+"${approve[@]}"} \
     --wait-for-state SUCCEEDED --wait-for-state FAILED --wait-for-state CANCELED \
     --max-wait-seconds 3600 --wait-interval-seconds 15) || true
   [ -n "$out" ] || die "Couldn't start the $kind job. See the OCI error above."
@@ -141,6 +145,15 @@ run_job() {
 }
 
 job_log() { ocx resource-manager job get-job-logs-content --job-id "$1" | jq -r '.data'; }
+
+# The human part of a Terraform plan from a Resource Manager job log: drop the
+# "<date> <time>[TERRAFORM_CONSOLE] [INFO]" prefix, keep from the first heading to the end of the plan.
+plan_summary() {
+  sed -E 's/^[0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9:]{8} ?\[TERRAFORM_CONSOLE\] \[[A-Z]+\] ?//' | awk '
+    /^(Terraform will perform the following actions|Changes to Outputs:|No changes\.)/ { show = 1 }
+    show && /^(─|Saved the plan|You can apply this plan|Terraform has compared your real infrastructure)/ { exit }
+    show { print }'
+}
 
 # ------------------------------------------------------------------ commands
 
@@ -201,9 +214,10 @@ cmd_up() {
     --arg tenancy "$TENANCY" --arg region "$HOME_REGION" --arg compartment "$COMPARTMENT" \
     --arg key "$(cat "$key.pub")" --arg cidr "$cidr" --arg name "$INSTANCE_NAME" --arg email "$email" \
     --arg tz "${BOX_TIMEZONE:-}" --arg extra "${BOX_EXTRA_PACKAGES:-}" --arg office "${BOX_INSTALL_LIBREOFFICE:-}" \
+    --arg ubuntu "${BOX_UBUNTU_VERSION:-}" \
     '{tenancy_ocid: $tenancy, region: $region, compartment_ocid: $compartment,
       ssh_public_key: $key, allowed_ssh_cidr: $cidr, instance_name: $name, budget_alert_email: $email,
-      timezone: $tz, extra_packages: $extra, install_libreoffice: $office}
+      timezone: $tz, extra_packages: $extra, install_libreoffice: $office, ubuntu_version: $ubuntu}
      | with_entries(select(.value != ""))')
   stack_id=$(find_stack)
 
@@ -272,9 +286,19 @@ cmd_connect() {
   fi
   log "$(ssh "${SSH_OPTS[@]}" "ubuntu@$IP" cat /var/lib/desktop-setup/status)"
 
-  if [ "$(ssh "${SSH_OPTS[@]}" "ubuntu@$IP" sudo passwd -S ubuntu | awk '{print $2}')" != P ]; then
+  # "<rdp server> <password state>": xrdp (Ubuntu 24.04) or gnome (25.10+, GNOME Remote Desktop).
+  # Desktops made before set-desktop-password existed count as set once 'ubuntu' has a password.
+  local server password
+  read -r server password < <(ssh "${SSH_OPTS[@]}" "ubuntu@$IP" '
+    s=$(cat /var/lib/desktop-setup/rdp-server 2>/dev/null || echo xrdp)
+    if [ -f /var/lib/desktop-setup/password-set ]; then p=set
+    elif [ "$s" = xrdp ] && [ "$(sudo passwd -S ubuntu | cut -d" " -f2)" = P ]; then p=set
+    else p=unset; fi
+    echo "$s $p"')
+  if [ "$password" != set ]; then
     log "Set the password you will type in Remote Desktop (user: ubuntu)"
-    ssh -t "${SSH_OPTS[@]}" "ubuntu@$IP" sudo passwd ubuntu
+    ssh -t "${SSH_OPTS[@]}" "ubuntu@$IP" \
+      'if [ -x /usr/local/sbin/set-desktop-password ]; then sudo set-desktop-password; else sudo passwd ubuntu; fi'
   fi
 
   port_open "$RDP_PORT" && die "Port $RDP_PORT is already in use on this computer. Close the other tunnel, or set BOX_RDP_PORT to another port."
@@ -291,8 +315,13 @@ cmd_connect() {
   done
 
   local rdp="$STATE_DIR/desktop.rdp"
-  printf 'full address:s:localhost:%s\r\nusername:s:ubuntu\r\nscreen mode id:i:1\r\n' "$RDP_PORT" >"$rdp"
+  # GNOME Remote Desktop hands the client over to the session with a server redirection,
+  # which Windows App on macOS only follows with "use redirection server name".
+  printf 'full address:s:localhost:%s\r\nusername:s:ubuntu\r\nscreen mode id:i:1\r\nsession bpp:i:24\r\nuse redirection server name:i:1\r\n' \
+    "$RDP_PORT" >"$rdp"
   log "Tunnel open. Remote Desktop: localhost:$RDP_PORT, user ubuntu"
+  [ "$server" = gnome ] &&
+    log "You sign in twice: first in the Remote Desktop prompt, then on the Ubuntu login screen. Same user and password."
   case "$(uname -s)" in
     Darwin) open "$rdp" 2>/dev/null || warn "Install 'Windows App' from the App Store, then open $rdp" ;;
     Linux) xdg-open "$rdp" >/dev/null 2>&1 || warn "Open Remmina and connect to localhost:$RDP_PORT" ;;
@@ -325,6 +354,80 @@ cmd_ssh() {
   exec ssh "${SSH_OPTS[@]}" "ubuntu@$IP" "$@"
 }
 
+cmd_plan() {
+  init_context
+  local stack_id job_id zip="$STATE_DIR/stack.zip"
+  stack_id=$(find_stack)
+  [ -n "$stack_id" ] || die "No stack named '$STACK_NAME' in $HOME_REGION yet. Run './box up' to create the desktop."
+
+  # Plan against the Terraform in this folder, with the variables the stack already has.
+  build_zip "$zip"
+  log "Uploading your local Terraform to the stack (its variables stay as they are)"
+  ocx resource-manager stack update --stack-id "$stack_id" --config-source "$zip" \
+    --force --wait-for-state ACTIVE >/dev/null
+
+  log "Planning (1-2 minutes). Nothing on the desktop changes..."
+  if ! job_id=$(run_job plan "$stack_id"); then
+    [ -n "$job_id" ] || exit 1
+    job_log "$job_id" | tail -n 30 >&2
+    die "Plan failed (job $job_id). Full log: oci resource-manager job get-job-logs-content --job-id $job_id"
+  fi
+
+  local plan
+  plan=$(job_log "$job_id" | plan_summary)
+  if [ -n "$plan" ]; then echo "$plan"; else job_log "$job_id" | tail -n 40; fi
+  case $plan in
+    *"Terraform will perform"*) log "Nothing was changed. './box up' applies this plan." ;;
+    *"Changes to Outputs"*) log "Only output values differ; nothing on the desktop would change." ;;
+    *"No changes."*) log "Your desktop already matches this Terraform." ;;
+  esac
+}
+
+# Close the graphical desktop session(s) of 'ubuntu' (not SSH) and restart the RDP service.
+close_desktop_sessions() {
+  ssh "${SSH_OPTS[@]}" "ubuntu@$IP" 'sudo bash -s' <<'EOF'
+for s in $(loginctl list-sessions --no-legend | awk '$3 == "ubuntu" {print $1}'); do
+  case $(loginctl show-session "$s" -p Type --value) in
+    x11 | wayland) loginctl terminate-session "$s" && echo "Closed desktop session $s" ;;
+  esac
+done
+sleep 2
+if systemctl is-enabled --quiet xrdp 2>/dev/null; then systemctl restart xrdp; fi
+EOF
+}
+
+confirm_close() {
+  [ "${1:-}" = "--yes" ] && return 0
+  warn "This closes your desktop session. Apps open on the desktop are closed, and unsaved work in them is lost."
+  printf 'Continue? [y/N] ' >&2
+  local answer
+  read -r answer
+  case $answer in y | Y | yes) ;; *) die "Cancelled." ;; esac
+}
+
+cmd_reset() {
+  init_context
+  require_ip
+  ssh_opts
+  confirm_close "${1:-}"
+  close_desktop_sessions
+  log "Done. Run './box connect' to start a fresh session."
+}
+
+cmd_update() {
+  init_context
+  require_ip
+  ssh_opts
+  confirm_close "${1:-}"
+  close_desktop_sessions
+  log "Copying the latest setup script and running it (a few minutes)..."
+  scp -q "${SSH_OPTS[@]}" "$ROOT/scripts/setup-desktop.sh" "ubuntu@$IP:/tmp/setup-desktop.sh"
+  ssh "${SSH_OPTS[@]}" "ubuntu@$IP" \
+    'sudo install -m 0755 /tmp/setup-desktop.sh /usr/local/sbin/setup-desktop.sh &&
+     sudo /usr/local/sbin/setup-desktop.sh 2>&1 | sudo tee -a /var/log/desktop-setup.log | grep -E "OK |FAIL|finished"'
+  log "Done. Run './box connect' to use the desktop."
+}
+
 cmd_down() {
   local yes=false
   [ "${1:-}" = "--yes" ] && yes=true
@@ -353,7 +456,7 @@ cmd_down() {
 }
 
 usage() {
-  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
 Options for 'up':
@@ -363,16 +466,20 @@ Options for 'up':
   --ssh-key ~/.ssh/id_ed25519   use your own key (default: a new ~/.ssh/oci-linux-box)
 
 Environment: OCI_CLI_PROFILE, BOX_COMPARTMENT_OCID, BOX_INSTANCE_NAME, BOX_RDP_PORT,
-             BOX_TIMEZONE, BOX_EXTRA_PACKAGES, BOX_INSTALL_LIBREOFFICE=false
+             BOX_UBUNTU_VERSION (default: latest), BOX_TIMEZONE, BOX_EXTRA_PACKAGES,
+             BOX_INSTALL_LIBREOFFICE=false
 EOF
 }
 
 case "${1:-}" in
   up) shift; cmd_up "$@" ;;
+  plan) shift; cmd_plan "$@" ;;
   connect) shift; cmd_connect "$@" ;;
   status) shift; cmd_status "$@" ;;
   ssh) shift; cmd_ssh "$@" ;;
   down) shift; cmd_down "$@" ;;
+  reset) shift; cmd_reset "$@" ;;
+  update) shift; cmd_update "$@" ;;
   zip) build_zip "$ROOT/oci-desktop.zip" && log "Built $ROOT/oci-desktop.zip" ;;
   -h | --help | help | "") usage ;;
   *) usage; exit 1 ;;

@@ -1,11 +1,15 @@
 # Free Ubuntu desktop on Oracle Cloud
 
-Creates one Ubuntu 24.04 GNOME desktop in your own OCI account, inside the Always Free allowance:
+Creates one Ubuntu GNOME desktop in your own OCI account, inside the Always Free allowance:
 4 Ampere (ARM) cores, 24 GB RAM, 100 GB disk. You connect to it with any Remote Desktop app.
 
-Installed for you: Google Chrome, Claude Desktop (Linux beta), GNOME Terminal, VLC,
-Python 3.12 (with venv, pip, pipx), Node.js 24, LibreOffice, Git, build tools and the usual
-command-line utilities.
+It uses the newest Ubuntu release OCI offers for Ampere machines. Today that is 24.04; Oracle
+hasn't published 26.04 images yet, and new desktops will get 26.04 by themselves once it does.
+To pin a release instead, set `BOX_UBUNTU_VERSION=24.04` (or `ubuntu_version` in Terraform).
+
+Installed for you: Google Chrome, Claude Desktop (Linux beta), a terminal, VLC, Python
+(the release's own `python3`, with venv, pip and pipx; 3.12 on 24.04, 3.14 on 26.04),
+Node.js 24, LibreOffice, Git, build tools and the usual command-line utilities.
 
 ## Before you start (once)
 
@@ -52,14 +56,27 @@ Ctrl+C when you are done.
 Remote Desktop apps: Windows has one built in; on Mac install **Windows App** from the App
 Store; on Linux use **Remmina**.
 
+On Ubuntu 25.10 and newer, GNOME can no longer run on Xorg, so the desktop uses GNOME's own
+RDP server instead of xrdp. You then sign in twice: first in the Remote Desktop prompt, then on
+the Ubuntu login screen, with the same user and password both times. The `.rdp` file that
+`./box connect` opens already has the setting Windows App on Mac needs for this.
+
 Other commands:
 
 | Command | What it does |
 | --- | --- |
 | `./box status` | VM state and setup progress |
 | `./box ssh` | A shell on the desktop |
+| `./box plan` | Shows what `./box up` would change on your desktop, without changing it |
 | `./box up` | Safe to run again: applies config changes without rebuilding the VM |
+| `./box reset` | Closes a stuck desktop session without rebooting (asks first) |
+| `./box update` | Re-runs the latest setup on an existing desktop, e.g. to get fixes (asks first) |
 | `./box down` | Deletes the VM, its disk and network (asks you to confirm) |
+
+**Disconnecting keeps your desktop running.** Close the Remote Desktop window (or press Ctrl+C
+in the `box connect` terminal) and your apps keep running; `./box connect` takes you back to
+them. If you ever can't get back in, run `./box reset` instead of rebooting the VM. Log out from
+inside the desktop only when you want to close everything.
 
 Remote desktop is never open to the internet. Only SSH (key login only) is, and the desktop
 travels inside that SSH connection.
@@ -73,7 +90,9 @@ travels inside that SSH connection.
 3. Fill in the form (SSH public key, email for spend alerts), tick **Run apply**, click
    **Create**.
 4. The job's **Outputs** tab has the commands to watch setup, set your password and open
-   the tunnel. Then connect Remote Desktop to `localhost:13389`, user `ubuntu`.
+   the tunnel. Then connect Remote Desktop to `localhost:13389`, user `ubuntu`. On Ubuntu
+   25.10+ with Windows App on Mac, edit the connection's `.rdp` file and set
+   `use redirection server name:i:1`, or the session closes right after you sign in.
 
 If the job fails with **Out of host capacity**, edit the stack, pick another availability
 domain, and apply again.
@@ -91,6 +110,8 @@ terraform apply
 ```
 
 The Terraform state then lives on your laptop, not in OCI, so don't mix this with `./box`.
+A desktop made with `./box up` is unknown to local Terraform: a local `terraform plan` shows it
+being created again. Use `./box plan` to preview changes to that desktop.
 </details>
 
 ## Good to know
@@ -101,11 +122,21 @@ The Terraform state then lives on your laptop, not in OCI, so don't mix this wit
   (Cowork needs virtualization that this VM doesn't have). Chat and Claude Code work.
 - **Video** plays over Remote Desktop but isn't smooth. It's fine for short clips, not
   for watching films.
-- **Updates.** Security updates install automatically. Chrome, Claude Desktop and Node
-  update with `sudo apt update && sudo apt upgrade`.
+- **Updates.** Security updates install automatically, except for the remote desktop
+  service (xrdp, or GNOME Remote Desktop on 25.10+): upgrading or restarting it would cut you
+  off from your open session, so it is never touched automatically. Update it, Chrome,
+  Claude Desktop and Node with `sudo apt update && sudo apt upgrade`, then `./box reset`.
+- **Desktops made before 6 December 2026** can lose their session after automatic updates and
+  need a reboot to reconnect. Run `./box update` once to fix that.
+- **Changing the password.** Run `sudo set-desktop-password` on the desktop (`./box ssh`).
 - **Something failed to install?** `./box status` (and the SSH login message) tells you which
   step failed. Re-run `sudo /usr/local/sbin/setup-desktop.sh` on the desktop; it is safe to
   run again.
+- **Ubuntu upgrades.** An existing desktop keeps the release it was created with; re-running
+  `./box up` never rebuilds it. To move to a newer release, either run `./box down` and
+  `./box up` (you lose what's on the disk), or upgrade in place with `sudo do-release-upgrade`.
+  Upgrading 24.04 to 26.04 in place swaps xrdp for GNOME Remote Desktop, which this setup
+  doesn't do for you.
 - **Staying free.** One of these desktops uses the whole free ARM allowance. A second VM,
   or more than 200 GB of disk in total, costs money. The spend alert emails you if that
   ever happens.
