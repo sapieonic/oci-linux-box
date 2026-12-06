@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Fake OCI CLI for tests/box_test.sh. Answers the calls box makes with canned JSON and keeps a
+# little state (does the stack exist, how many apply jobs ran) in the directory above bin/.
+#
+# Knobs (environment):
+#   MOCK_SUCCEED_AT  apply attempt that succeeds (default 3; earlier ones fail)
+#   MOCK_LOG         text of failed job logs (default: an "Out of host capacity" error)
+#   MOCK_LOG_FILE    file whose contents are returned as the job log (wins over MOCK_LOG)
+#   MOCK_PLAN_STATE  lifecycle state of plan jobs (default SUCCEEDED)
+#   MOCK_VM_STATE    VM lifecycle state, or "none" for no VM (default RUNNING)
+
+M=$(cd "$(dirname "$0")/.." && pwd)
+echo "oci $*" >>"$M/calls.log"
+[ "$1" = --region ] && shift 2
+
+case "$1 $2 $3" in
+  "iam region-subscription list")
+    echo '{"data":[{"region-name":"us-phoenix-1","is-home-region":false},{"region-name":"ap-mumbai-1","is-home-region":true}]}' ;;
+  "iam user get") echo '{"data":{"email":"tester@example.com"}}' ;;
+  "iam availability-domain list") echo '{"data":[{"name":"AD-1"},{"name":"AD-2"},{"name":"AD-3"}]}' ;;
+  "resource-manager stack list-terraform-versions")
+    echo '{"data":{"items":[{"name":"1.2.x"},{"name":"1.10.x"},{"name":"1.5.x"}]}}' ;;
+  "resource-manager stack list")
+    if [ -f "$M/stack" ]; then echo '{"data":[{"id":"ocid.stack1"}]}'; fi ;;
+  "resource-manager stack create") touch "$M/stack"; echo '{"data":{"id":"ocid.stack1"}}' ;;
+  "resource-manager stack update") echo '{"data":{"id":"ocid.stack1"}}' ;;
+  "resource-manager stack delete") rm -f "$M/stack"; echo '{"data":{}}' ;;
+  "resource-manager job create-apply-job")
+    n=$(($(cat "$M/applies" 2>/dev/null || echo 0) + 1))
+    echo "$n" >"$M/applies"
+    state=FAILED
+    [ "$n" -ge "${MOCK_SUCCEED_AT:-3}" ] && state=SUCCEEDED
+    printf '{"data":{"id":"job%s","lifecycle-state":"%s"}}\n' "$n" "$state" ;;
+  "resource-manager job create-plan-job")
+    case "$*" in *execution-plan-strategy*) echo "mock: plan jobs take no execution plan strategy" >&2; exit 2 ;; esac
+    printf '{"data":{"id":"jobP","lifecycle-state":"%s"}}\n' "${MOCK_PLAN_STATE:-SUCCEEDED}" ;;
+  "resource-manager job create-destroy-job") echo '{"data":{"id":"jobD","lifecycle-state":"SUCCEEDED"}}' ;;
+  "resource-manager job get-job-logs-content")
+    if [ -n "${MOCK_LOG_FILE:-}" ]; then
+      jq -Rs '{data: .}' "$MOCK_LOG_FILE"
+    else
+      jq -n --arg log "${MOCK_LOG:-Error: 500-InternalError, Out of host capacity.}" '{data: $log}'
+    fi ;;
+  "compute instance list")
+    if [ "${MOCK_VM_STATE:-RUNNING}" = none ]; then
+      echo '{"data":[]}'
+    else
+      printf '{"data":[{"id":"ocid.inst1","lifecycle-state":"%s"}]}\n' "${MOCK_VM_STATE:-RUNNING}"
+    fi ;;
+  "compute instance list-vnics") echo '{"data":[{"public-ip":"203.0.113.5"}]}' ;;
+  *) echo "mock-oci: unhandled call: $*" >&2; exit 9 ;;
+esac

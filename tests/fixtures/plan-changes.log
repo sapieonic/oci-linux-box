@@ -1,0 +1,22 @@
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] Terraform has been successfully initialized!
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] data.oci_core_images.ubuntu: Reading...
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] oci_core_instance.desktop: Refreshing state... [id=ocid1.test.oc1..example]
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] Terraform used the selected providers to generate the following execution
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] plan. Resource actions are indicated with the following symbols:
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO]   ~ update in-place
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] Terraform will perform the following actions:
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO]   # oci_core_security_list.desktop will be updated in-place
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO]   ~ resource "oci_core_security_list" "desktop" {
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO]       ~ display_name = "old" -> "team-desktop-sl"
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO]     }
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] Plan: 0 to add, 1 to change, 0 to destroy.
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] Changes to Outputs:
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO]   + ubuntu_version = "26.04"
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] ─────────────────────────────────────────────────────────────────────────────
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] Saved the plan to: <path hidden>

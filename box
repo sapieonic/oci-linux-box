@@ -401,7 +401,7 @@ confirm_close() {
   warn "This closes your desktop session. Apps open on the desktop are closed, and unsaved work in them is lost."
   printf 'Continue? [y/N] ' >&2
   local answer
-  read -r answer
+  read -r answer || true # end of input counts as "no"
   case $answer in y | Y | yes) ;; *) die "Cancelled." ;; esac
 }
 
@@ -440,7 +440,7 @@ cmd_down() {
     warn "This permanently deletes the VM '$INSTANCE_NAME', its disk (everything saved on the desktop) and its network."
     printf 'Type the VM name to confirm: ' >&2
     local answer
-    read -r answer
+    read -r answer || true # end of input counts as "no"
     [ "$answer" = "$INSTANCE_NAME" ] || die "Cancelled."
   fi
 

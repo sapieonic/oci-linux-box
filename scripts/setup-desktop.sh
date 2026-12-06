@@ -12,12 +12,18 @@ EXTRA_PACKAGES=""
 # shellcheck disable=SC1091
 [ -f /etc/desktop-setup.env ] && . /etc/desktop-setup.env
 
-ARCH=$(dpkg --print-architecture)
-# shellcheck disable=SC1091
-UBUNTU=$(. /etc/os-release && echo "$VERSION_ID")
 # GNOME can't run on Xorg from Ubuntu 25.10 on, so xrdp has no GNOME session to start there.
 # Newer releases use GNOME's own RDP server (GNOME Remote Desktop) in Remote Login mode instead.
-if dpkg --compare-versions "$UBUNTU" ge 25.10; then RDP_SERVER=gnome; else RDP_SERVER=xrdp; fi
+# Takes a VERSION_ID like 24.04 (YY.MM, so dropping the dot gives a comparable number).
+rdp_server_for() {
+  local v=${1/./}
+  if [ "${v:-0}" -ge 2510 ] 2>/dev/null; then echo gnome; else echo xrdp; fi
+}
+
+ARCH=$(dpkg --print-architecture 2>/dev/null || uname -m)
+# shellcheck disable=SC1091
+UBUNTU=$([ -f /etc/os-release ] && . /etc/os-release && echo "$VERSION_ID")
+RDP_SERVER=$(rdp_server_for "$UBUNTU")
 STATE=/var/lib/desktop-setup
 DESKTOP_USER=ubuntu
 CLAUDE_KEY_FPR=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
@@ -176,8 +182,8 @@ configure_gnome_rdp() {
   # Login credentials are set by set-desktop-password.
 }
 
-install_password_helper() {
-  cat >/usr/local/sbin/set-desktop-password <<'EOF'
+password_helper_script() {
+  cat <<'EOF'
 #!/usr/bin/env bash
 # Sets the password you type in Remote Desktop (user ubuntu). Run: sudo set-desktop-password
 set -euo pipefail
@@ -197,7 +203,11 @@ fi
 touch /var/lib/desktop-setup/password-set
 echo "Done. Log in to Remote Desktop as 'ubuntu' with this password."
 EOF
-  chmod 0755 /usr/local/sbin/set-desktop-password
+}
+
+install_password_helper() {
+  password_helper_script >/usr/local/sbin/set-desktop-password &&
+    chmod 0755 /usr/local/sbin/set-desktop-password
 }
 
 check_versions() {
@@ -245,23 +255,28 @@ EOF
 
 # ------------------------------------------------------------------ run
 
-log "Desktop setup starting: Ubuntu $UBUNTU on $ARCH, remote desktop via $RDP_SERVER"
-mkdir -p "$STATE"
-echo "$RDP_SERVER" >"$STATE/rdp-server"
-step "Node.js apt repo" add_node_repo
-step "Claude Desktop apt repo" add_claude_repo
-install_packages
-step "remote desktop ($RDP_SERVER)" configure_remote_desktop
-step "password helper" install_password_helper
-step "Python / Node.js 24 versions" check_versions
-step "Google Chrome" install_chrome
-step "desktop defaults" set_desktop_defaults
+main() {
+  log "Desktop setup starting: Ubuntu $UBUNTU on $ARCH, remote desktop via $RDP_SERVER"
+  mkdir -p "$STATE"
+  echo "$RDP_SERVER" >"$STATE/rdp-server"
+  step "Node.js apt repo" add_node_repo
+  step "Claude Desktop apt repo" add_claude_repo
+  install_packages
+  step "remote desktop ($RDP_SERVER)" configure_remote_desktop
+  step "password helper" install_password_helper
+  step "Python / Node.js 24 versions" check_versions
+  step "Google Chrome" install_chrome
+  step "desktop defaults" set_desktop_defaults
 
-if [ ${#FAILED[@]} -eq 0 ]; then
-  msg="Desktop setup finished OK at $(date '+%F %T')."
-else
-  msg="Desktop setup finished with failures at $(date '+%F %T'): ${FAILED[*]}. See /var/log/desktop-setup.log and re-run: sudo /usr/local/sbin/setup-desktop.sh"
-fi
-echo "$msg" | tee "$STATE/status"
-echo "$msg" >/etc/motd
-log "DONE"
+  if [ ${#FAILED[@]} -eq 0 ]; then
+    msg="Desktop setup finished OK at $(date '+%F %T')."
+  else
+    msg="Desktop setup finished with failures at $(date '+%F %T'): ${FAILED[*]}. See /var/log/desktop-setup.log and re-run: sudo /usr/local/sbin/setup-desktop.sh"
+  fi
+  echo "$msg" | tee "$STATE/status"
+  echo "$msg" >/etc/motd
+  log "DONE"
+}
+
+# Run only when executed (cloud-init, 'box update'), not when the tests source this file.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

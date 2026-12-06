@@ -143,3 +143,17 @@ being created again. Use `./box plan` to preview changes to that desktop.
   ever happens.
 - **Local files.** `box` keeps its small state (SSH known hosts, the `.rdp` file, a cached
   region) in `~/.oci-linux-box`.
+
+## Checks
+
+Every pull request and push to `main` runs these in GitHub Actions; you can run them locally too.
+
+| Command | What it checks |
+| --- | --- |
+| `tests/check_terraform.sh` | `terraform fmt` and `validate` (CI uses 1.5.7, the version Resource Manager runs), the rendered cloud-init (valid YAML, under OCI's 32 KB limit), `schema.yaml` matching `variables.tf` |
+| `shellcheck box scripts/setup-desktop.sh tests/*.sh tests/mock-oci` | Shell scripts |
+| `tests/box_test.sh` | `box` against a fake OCI CLI. CI also runs it with macOS's bash 3.2 (`BOX_BASH=/bin/bash`) |
+| `tests/setup_test.sh` | The setup script's logic: release → RDP server, package groups, apt fallback, password helper |
+| `tests/check_packages.sh` | Every apt package the setup installs exists in Ubuntu 24.04 and 26.04 (downloads ~35 MB) |
+
+None of them touch a real OCI account or VM.
