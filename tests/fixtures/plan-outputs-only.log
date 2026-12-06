@@ -1,0 +1,46 @@
+2026/12/06 07:04:23[TERRAFORM_CONSOLE] [INFO] Getting providers from registry and/or custom terraform providers
+2026/12/06 07:04:24[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:04:24[TERRAFORM_CONSOLE] [INFO] Initializing provider plugins...
+2026/12/06 07:04:24[TERRAFORM_CONSOLE] [INFO] - Reusing previous version of oracle/oci from the dependency lock file
+2026/12/06 07:04:27[TERRAFORM_CONSOLE] [INFO] - Installing oracle/oci v9.15.0...
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] - Installed oracle/oci v9.15.0 (signed by a HashiCorp partner, key ID 1533A49284137CEB)
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] Partner and community providers are signed by their developers.
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] If you'd like to know more about provider signing, you can read about it here:
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] https://www.terraform.io/docs/cli/plugins/signing.html
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] Terraform has been successfully initialized!
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] You may now begin working with Terraform. Try running "terraform plan" to see
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] any changes that are required for your infrastructure. All Terraform commands
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] should now work.
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] If you ever set or change modules or backend configuration for Terraform,
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] rerun this command to reinitialize your working directory. If you forget, other
+2026/12/06 07:04:30[TERRAFORM_CONSOLE] [INFO] commands will detect it and remind you to do so if necessary.
+2026/12/06 07:04:31[TERRAFORM_CONSOLE] [INFO] Loading Environment variables from var.env file...
+2026/12/06 07:04:35[TERRAFORM_CONSOLE] [INFO] data.oci_core_images.ubuntu: Reading...
+2026/12/06 07:04:35[TERRAFORM_CONSOLE] [INFO] data.oci_identity_availability_domains.ads: Reading...
+2026/12/06 07:04:35[TERRAFORM_CONSOLE] [INFO] oci_core_vcn.desktop: Refreshing state... [id=ocid1.test.oc1..example]
+2026/12/06 07:04:35[TERRAFORM_CONSOLE] [INFO] data.oci_identity_availability_domains.ads: Read complete after 0s [id=IdentityAvailabilityDomainsDataSource-1]
+2026/12/06 07:04:35[TERRAFORM_CONSOLE] [INFO] oci_core_internet_gateway.desktop: Refreshing state... [id=ocid1.test.oc1..example]
+2026/12/06 07:04:35[TERRAFORM_CONSOLE] [INFO] oci_core_security_list.desktop: Refreshing state... [id=ocid1.test.oc1..example]
+2026/12/06 07:04:35[TERRAFORM_CONSOLE] [INFO] oci_core_route_table.desktop: Refreshing state... [id=ocid1.test.oc1..example]
+2026/12/06 07:04:35[TERRAFORM_CONSOLE] [INFO] data.oci_core_images.ubuntu: Read complete after 1s [id=CoreImagesDataSource-1]
+2026/12/06 07:04:35[TERRAFORM_CONSOLE] [INFO] oci_core_subnet.desktop: Refreshing state... [id=ocid1.test.oc1..example]
+2026/12/06 07:04:35[TERRAFORM_CONSOLE] [INFO] oci_core_instance.desktop: Refreshing state... [id=ocid1.test.oc1..example]
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO] Changes to Outputs:
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO]   ~ step2_set_password = "ssh -t ubuntu@203.0.113.5 'sudo passwd ubuntu'" -> "ssh -t ubuntu@203.0.113.5 sudo set-desktop-password"
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO]   + ubuntu_version     = "26.04"
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO] You can apply this plan to save these new output values to the Terraform
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO] state, without changing any real infrastructure.
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO] ─────────────────────────────────────────────────────────────────────────────
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO] Saved the plan to: <path hidden>
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO] To perform exactly these actions, run the following command to apply:
+2026/12/06 07:04:36[TERRAFORM_CONSOLE] [INFO]     terraform apply "<path hidden>"
+2026/12/06 07:04:38[TERRAFORM_CONSOLE] [INFO] 

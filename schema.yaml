@@ -28,6 +28,7 @@ variableGroups:
 
   - title: "Software"
     variables:
+      - ubuntu_version
       - timezone
       - install_libreoffice
       - extra_packages
@@ -85,6 +86,11 @@ variables:
       - 0
       - 1
       - 2
+
+  ubuntu_version:
+    type: string
+    title: "Ubuntu release"
+    description: "\"latest\" picks the newest release OCI offers for Ampere A1, or pin one like 24.04."
 
   timezone:
     type: string

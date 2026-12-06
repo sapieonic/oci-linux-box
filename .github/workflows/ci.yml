@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  terraform:
+    name: Terraform
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          # The version OCI Resource Manager runs for this stack.
+          terraform_version: 1.5.7
+          terraform_wrapper: false
+      - name: Install PyYAML
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml
+      - name: Format, validate, cloud-init, schema.yaml
+        run: tests/check_terraform.sh
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: ShellCheck scripts
+        run: shellcheck box scripts/setup-desktop.sh tests/*.sh tests/mock-oci
+      - name: ShellCheck the generated set-desktop-password helper
+        run: |
+          bash -c '. scripts/setup-desktop.sh && password_helper_script' > "$RUNNER_TEMP/set-desktop-password"
+          shellcheck "$RUNNER_TEMP/set-desktop-password"
+
+  tests:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            box_bash: bash
+          # macOS ships bash 3.2, which is what most people will run box with.
+          - os: macos-latest
+            box_bash: /bin/bash
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: box (against a fake OCI CLI)
+        run: BOX_BASH=${{ matrix.box_bash }} ${{ matrix.box_bash }} tests/box_test.sh
+      - name: setup-desktop.sh logic
+        run: tests/setup_test.sh
+
+  packages:
+    name: Ubuntu package names
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Every package exists in Ubuntu 24.04 and 26.04
+        run: tests/check_packages.sh

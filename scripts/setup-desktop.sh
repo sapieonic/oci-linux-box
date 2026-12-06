@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Turns a fresh Ubuntu 24.04 (arm64 or amd64) VM into a GNOME desktop reachable over RDP.
+# Turns a fresh Ubuntu 24.04 or newer (arm64 or amd64) VM into a GNOME desktop reachable over RDP.
 # Runs once from cloud-init. Safe to re-run by hand: sudo /usr/local/sbin/setup-desktop.sh
 # One failing download or package does not stop the rest; failures are listed at the end.
 
@@ -12,7 +12,19 @@ EXTRA_PACKAGES=""
 # shellcheck disable=SC1091
 [ -f /etc/desktop-setup.env ] && . /etc/desktop-setup.env
 
-ARCH=$(dpkg --print-architecture)
+# GNOME can't run on Xorg from Ubuntu 25.10 on, so xrdp has no GNOME session to start there.
+# Newer releases use GNOME's own RDP server (GNOME Remote Desktop) in Remote Login mode instead.
+# Takes a VERSION_ID like 24.04 (YY.MM, so dropping the dot gives a comparable number).
+rdp_server_for() {
+  local v=${1/./}
+  if [ "${v:-0}" -ge 2510 ] 2>/dev/null; then echo gnome; else echo xrdp; fi
+}
+
+ARCH=$(dpkg --print-architecture 2>/dev/null || uname -m)
+# shellcheck disable=SC1091
+UBUNTU=$([ -f /etc/os-release ] && . /etc/os-release && echo "$VERSION_ID")
+RDP_SERVER=$(rdp_server_for "$UBUNTU")
+STATE=/var/lib/desktop-setup
 DESKTOP_USER=ubuntu
 CLAUDE_KEY_FPR=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
 FAILED=()
@@ -41,11 +53,16 @@ apt_install() { apt_get install -y "$@"; }
 # (one dependency solve, one round of dpkg triggers); groups only matter if that fails.
 package_groups() {
   cat <<EOF
-base tools|ca-certificates curl wget gnupg git vim nano htop tmux tree jq zip unzip p7zip-full build-essential net-tools dnsutils rsync
-GNOME desktop + xrdp|ubuntu-desktop-minimal xrdp xorgxrdp dbus-x11 gnome-terminal gnome-tweaks gnome-keyring gnome-text-editor gnome-calculator evince eog file-roller fonts-noto-color-emoji fonts-liberation
-Python 3.12|python3 python3-venv python3-pip python3-dev pipx
+base tools|ca-certificates curl wget gnupg git vim nano htop tmux tree jq zip unzip 7zip build-essential net-tools bind9-dnsutils rsync openssl
+Python 3|python3 python3-venv python3-pip python3-dev pipx
 VLC|vlc
 EOF
+  if [ "$RDP_SERVER" = gnome ]; then
+    # ubuntu-desktop-minimal already brings the terminal, editor, calculator and viewers here.
+    echo "GNOME desktop + GNOME Remote Desktop|ubuntu-desktop-minimal gnome-remote-desktop gnome-tweaks gnome-keyring file-roller fonts-noto-color-emoji fonts-liberation"
+  else
+    echo "GNOME desktop + xrdp|ubuntu-desktop-minimal xrdp xorgxrdp dbus-x11 gnome-terminal gnome-tweaks gnome-keyring gnome-text-editor gnome-calculator evince eog file-roller fonts-noto-color-emoji fonts-liberation"
+  fi
   [ "$INSTALL_LIBREOFFICE" = "true" ] &&
     echo "LibreOffice|libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-gtk3"
   [ -f /etc/apt/sources.list.d/nodesource.list ] && echo "Node.js 24|nodejs"
@@ -92,19 +109,7 @@ install_packages() {
   done < <(package_groups)
 }
 
-configure_xrdp() {
-  dpkg -s xrdp >/dev/null 2>&1 || return 1
-  adduser xrdp ssl-cert
-
-  # Start the normal Ubuntu-flavoured GNOME session inside xrdp.
-  local rc=/etc/skel/.xsessionrc
-  cat >"$rc" <<'EOF'
-export GNOME_SHELL_SESSION_MODE=ubuntu
-export XDG_CURRENT_DESKTOP=ubuntu:GNOME
-export XDG_CONFIG_DIRS=/etc/xdg/xdg-ubuntu:/etc/xdg
-EOF
-  install -o "$DESKTOP_USER" -g "$DESKTOP_USER" -m 0644 "$rc" "/home/$DESKTOP_USER/.xsessionrc"
-
+configure_remote_desktop() {
   # Stop the "Authentication required" pop-ups GNOME shows in remote sessions
   # (colour profiles and the package-list refresh).
   cat >/etc/polkit-1/rules.d/45-remote-desktop.rules <<'EOF'
@@ -119,12 +124,94 @@ polkit.addRule(function (action, subject) {
 });
 EOF
 
-  systemctl enable --now xrdp
+  # Library updates (libssl, perl, ...) arrive almost daily, and after each one needrestart
+  # restarts every service using that library. Restarting the remote desktop service makes it
+  # forget the open desktop session, so keep needrestart away from it. Updates to the remote
+  # desktop packages themselves still install automatically; those are rare, and if one cuts
+  # the session off, 'box reset' recovers it without a reboot.
+  mkdir -p /etc/needrestart/conf.d
+  cat >/etc/needrestart/conf.d/50-remote-desktop.conf <<'EOF'
+# Restarting these ends or orphans the open desktop session.
+$nrconf{override_rc}{qr(^xrdp)} = 0;
+$nrconf{override_rc}{qr(^gnome-remote-desktop)} = 0;
+EOF
+
+  if [ "$RDP_SERVER" = gnome ]; then configure_gnome_rdp; else configure_xrdp; fi
+}
+
+configure_xrdp() {
+  dpkg -s xrdp >/dev/null 2>&1 || return 1
+  adduser xrdp ssl-cert
+
+  # Start the normal Ubuntu-flavoured GNOME session inside xrdp.
+  local rc=/etc/skel/.xsessionrc
+  cat >"$rc" <<'EOF'
+export GNOME_SHELL_SESSION_MODE=ubuntu
+export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+export XDG_CONFIG_DIRS=/etc/xdg/xdg-ubuntu:/etc/xdg
+EOF
+  install -o "$DESKTOP_USER" -g "$DESKTOP_USER" -m 0644 "$rc" "/home/$DESKTOP_USER/.xsessionrc"
+
+  # xrdp only rejoins a running session when the colour depth matches, and clients sometimes
+  # ask for 32-bit. Capping everything at 24-bit means every reconnect finds your session.
+  sed -i 's/^max_bpp=.*/max_bpp=24/' /etc/xrdp/xrdp.ini
+
+  # Restarting also restarts xrdp-sesman, so run this only when no desktop session is open
+  # (first boot, or after 'box update' has closed it).
+  systemctl enable xrdp && systemctl restart xrdp
+}
+
+configure_gnome_rdp() {
+  # Remote Login mode: each RDP connection gets the GDM login screen and its own
+  # headless GNOME session, so nobody needs to be logged in on the VM.
+  dpkg -s gnome-remote-desktop >/dev/null 2>&1 || return 1
+  local dir=/var/lib/gnome-remote-desktop
+  install -d -o gnome-remote-desktop -g gnome-remote-desktop -m 0700 "$dir"
+  if [ ! -f "$dir/rdp-tls.crt" ]; then
+    openssl req -newkey rsa:2048 -nodes -x509 -days 3650 -subj "/CN=$(hostname)" \
+      -keyout "$dir/rdp-tls.key" -out "$dir/rdp-tls.crt" || return 1
+    chown gnome-remote-desktop:gnome-remote-desktop "$dir/rdp-tls.key" "$dir/rdp-tls.crt"
+  fi
+  systemctl set-default graphical.target
+  systemctl start display-manager
+  systemctl enable --now gnome-remote-desktop.service &&
+    grdctl --system rdp set-tls-key "$dir/rdp-tls.key" &&
+    grdctl --system rdp set-tls-cert "$dir/rdp-tls.crt" &&
+    grdctl --system rdp enable &&
+    systemctl restart gnome-remote-desktop.service
+  # Login credentials are set by set-desktop-password.
+}
+
+password_helper_script() {
+  cat <<'EOF'
+#!/usr/bin/env bash
+# Sets the password you type in Remote Desktop (user ubuntu). Run: sudo set-desktop-password
+set -euo pipefail
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+read -rsp "New desktop password for 'ubuntu': " pw; echo
+read -rsp "Type it again: " pw2; echo
+[ "$pw" = "$pw2" ] || { echo "The passwords don't match."; exit 1; }
+[ "${#pw}" -ge 8 ] || { echo "Use at least 8 characters."; exit 1; }
+# The password goes in on stdin (echo/printf are shell builtins), never on a command line
+# where other processes could read it.
+echo "ubuntu:$pw" | chpasswd
+# GNOME Remote Desktop asks for its own login before the Ubuntu login screen; keep both the same.
+# Given only the username, grdctl reads the password from stdin.
+if [ "$(cat /var/lib/desktop-setup/rdp-server 2>/dev/null)" = gnome ]; then
+  printf '%s\n' "$pw" | grdctl --system rdp set-credentials ubuntu
+fi
+touch /var/lib/desktop-setup/password-set
+echo "Done. Log in to Remote Desktop as 'ubuntu' with this password."
+EOF
+}
+
+install_password_helper() {
+  password_helper_script >/usr/local/sbin/set-desktop-password &&
+    chmod 0755 /usr/local/sbin/set-desktop-password
 }
 
 check_versions() {
-  python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version' &&
-    node --version | grep -q '^v24\.'
+  python3 --version && node --version | grep -q '^v24\.'
 }
 
 install_chrome() {
@@ -141,7 +228,7 @@ set_desktop_defaults() {
   # Dock favourites: only apps that actually got installed.
   local apps=() f claude_file
   claude_file=$(grep -lis '^Name=Claude' /usr/share/applications/*.desktop | head -n1)
-  for f in google-chrome.desktop org.gnome.Terminal.desktop org.gnome.Nautilus.desktop \
+  for f in google-chrome.desktop org.gnome.Ptyxis.desktop org.gnome.Terminal.desktop org.gnome.Nautilus.desktop \
     "$(basename "${claude_file:-none}")" vlc.desktop libreoffice-calc.desktop libreoffice-writer.desktop; do
     [ -f "/usr/share/applications/$f" ] && apps+=("'$f'")
   done
@@ -168,21 +255,28 @@ EOF
 
 # ------------------------------------------------------------------ run
 
-log "Desktop setup starting on $ARCH"
-step "Node.js apt repo" add_node_repo
-step "Claude Desktop apt repo" add_claude_repo
-install_packages
-step "xrdp setup" configure_xrdp
-step "Python 3.12 / Node.js 24 versions" check_versions
-step "Google Chrome" install_chrome
-step "desktop defaults" set_desktop_defaults
+main() {
+  log "Desktop setup starting: Ubuntu $UBUNTU on $ARCH, remote desktop via $RDP_SERVER"
+  mkdir -p "$STATE"
+  echo "$RDP_SERVER" >"$STATE/rdp-server"
+  step "Node.js apt repo" add_node_repo
+  step "Claude Desktop apt repo" add_claude_repo
+  install_packages
+  step "remote desktop ($RDP_SERVER)" configure_remote_desktop
+  step "password helper" install_password_helper
+  step "Python / Node.js 24 versions" check_versions
+  step "Google Chrome" install_chrome
+  step "desktop defaults" set_desktop_defaults
 
-mkdir -p /var/lib/desktop-setup
-if [ ${#FAILED[@]} -eq 0 ]; then
-  msg="Desktop setup finished OK at $(date '+%F %T')."
-else
-  msg="Desktop setup finished with failures at $(date '+%F %T'): ${FAILED[*]}. See /var/log/desktop-setup.log and re-run: sudo /usr/local/sbin/setup-desktop.sh"
-fi
-echo "$msg" | tee /var/lib/desktop-setup/status
-echo "$msg" >/etc/motd
-log "DONE"
+  if [ ${#FAILED[@]} -eq 0 ]; then
+    msg="Desktop setup finished OK at $(date '+%F %T')."
+  else
+    msg="Desktop setup finished with failures at $(date '+%F %T'): ${FAILED[*]}. See /var/log/desktop-setup.log and re-run: sudo /usr/local/sbin/setup-desktop.sh"
+  fi
+  echo "$msg" | tee "$STATE/status"
+  echo "$msg" >/etc/motd
+  log "DONE"
+}
+
+# Run only when executed (cloud-init, 'box update'), not when the tests source this file.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

@@ -5,6 +5,11 @@ locals {
   ads = data.oci_identity_availability_domains.ads.availability_domains
   ad  = local.ads[var.availability_domain_index % length(local.ads)].name
 
+  # Newest Ubuntu release OCI offers for A1 (YY.MM sorts correctly as text), unless pinned.
+  ubuntu_versions = sort(distinct([for i in data.oci_core_images.ubuntu.images : i.operating_system_version]))
+  ubuntu_version  = var.ubuntu_version != "latest" ? var.ubuntu_version : try(local.ubuntu_versions[length(local.ubuntu_versions) - 1], "none")
+  ubuntu_images   = [for i in data.oci_core_images.ubuntu.images : i if i.operating_system_version == local.ubuntu_version]
+
   user_data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
     timezone            = var.timezone
     install_libreoffice = var.install_libreoffice
@@ -17,18 +22,17 @@ data "oci_identity_availability_domains" "ads" {
   compartment_id = var.tenancy_ocid
 }
 
-# Latest Ubuntu 24.04 (full, not Minimal) image for Ampere A1.
+# Every Ubuntu (full, not Minimal) image for Ampere A1, newest build first.
 data "oci_core_images" "ubuntu" {
-  compartment_id           = local.compartment_id
-  operating_system         = "Canonical Ubuntu"
-  operating_system_version = "24.04"
-  shape                    = local.shape
-  sort_by                  = "TIMECREATED"
-  sort_order               = "DESC"
+  compartment_id   = local.compartment_id
+  operating_system = "Canonical Ubuntu"
+  shape            = local.shape
+  sort_by          = "TIMECREATED"
+  sort_order       = "DESC"
 
   filter {
     name   = "display_name"
-    values = ["^Canonical-Ubuntu-24\\.04-aarch64-"]
+    values = ["^Canonical-Ubuntu-[0-9]{2}\\.[0-9]{2}-aarch64-"]
     regex  = true
   }
 }
@@ -124,7 +128,7 @@ resource "oci_core_instance" "desktop" {
 
   source_details {
     source_type             = "image"
-    source_id               = data.oci_core_images.ubuntu.images[0].id
+    source_id               = try(local.ubuntu_images[0].id, "")
     boot_volume_size_in_gbs = var.boot_volume_size_gbs
   }
 
@@ -134,14 +138,14 @@ resource "oci_core_instance" "desktop" {
   }
 
   lifecycle {
-    # A newer Ubuntu image, an edited setup script or a different availability
+    # A newer Ubuntu release or build, an edited setup script or a different availability
     # domain (only used to find capacity at creation) must never rebuild a
     # desktop someone is using. To get a fresh VM on purpose, destroy it first.
     ignore_changes = [availability_domain, source_details[0].source_id, metadata]
 
     precondition {
-      condition     = length(data.oci_core_images.ubuntu.images) > 0
-      error_message = "No Ubuntu 24.04 aarch64 image found for VM.Standard.A1.Flex in this region."
+      condition     = length(local.ubuntu_images) > 0
+      error_message = "No Ubuntu ${local.ubuntu_version} aarch64 image for VM.Standard.A1.Flex in this region. Available: ${join(", ", local.ubuntu_versions)}."
     }
   }
 }

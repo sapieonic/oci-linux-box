@@ -1,0 +1,7 @@
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] data.oci_core_images.ubuntu: Reading...
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] oci_core_instance.desktop: Refreshing state... [id=ocid1.test.oc1..example]
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] No changes. Your infrastructure matches the configuration.
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] 
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] Terraform has compared your real infrastructure against your configuration
+2026/12/06 07:10:01[TERRAFORM_CONSOLE] [INFO] and found no differences, so no changes are needed.
