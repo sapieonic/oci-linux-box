@@ -1,0 +1,7 @@
+# Company settings for box. Copy this file to box.conf (next to box) in your team's copy of the
+# repo and commit it there. Everyone who runs ./box from that copy gets these settings.
+
+# The only IP address (or range, /16 or narrower) allowed to reach the desktop: SSH and Remote
+# Desktop alike. Set it to your company VPN's static IP. With it set, ./box refuses --rdp-allow and
+# --lock-ip, and ./box connect and ./box ssh say so if you're not on the VPN.
+# ALLOW_ONLY_FROM=203.0.113.7

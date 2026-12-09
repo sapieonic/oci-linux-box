@@ -92,6 +92,107 @@ expect_status "empty --rdp-allow: exits 1" 1
 expect_out "empty --rdp-allow: says what it needs" "needs IPs, 'me' or 'none'"
 rm -f "$WORK/bin/curl"
 
+echo "up: desktop size"
+reset_state
+run MOCK_SUCCEED_AT=1 -- up
+[ "$(last_vars create | jq 'has("ocpus") or has("memory_in_gbs")')" = false ] &&
+  ok "new desktop: leaves the size to Terraform (2/12)" || bad "new desktop: leaves the size to Terraform (2/12)"
+expect_out "new desktop: says the size" "Desktop size: 2 cores and 12 GB"
+expect_no_out "new desktop: no cost warning" "more than Oracle's Always Free"
+reset_state
+run MOCK_SUCCEED_AT=1 -- up --cores 4 --memory 24
+[ "$(last_vars create | jq -c '{ocpus, memory_in_gbs}')" = '{"ocpus":"4","memory_in_gbs":"24"}' ] &&
+  ok "--cores/--memory: passed to the stack" || bad "--cores/--memory: passed to the stack"
+expect_out "over the free allowance: warns" "more than Oracle's Always Free allowance"
+expect_no_out "new desktop: doesn't ask about resizing" "Continue?"
+run MOCK_SUCCEED_AT=1 -- up
+[ "$(last_vars update | jq -c '{ocpus, memory_in_gbs}')" = '{"ocpus":"4","memory_in_gbs":"24"}' ] &&
+  ok "old stack with no size: keeps 4/24" || bad "old stack with no size: keeps 4/24"
+expect_out "old stack with no size: warns about cost" "./box up --cores 2 --memory 12"
+run MOCK_SUCCEED_AT=1 MOCK_STACK_OCPUS=2 MOCK_STACK_MEMORY=12 -- up
+[ "$(last_vars update | jq -c '{ocpus, memory_in_gbs}')" = '{"ocpus":"2","memory_in_gbs":"12"}' ] &&
+  ok "plain up keeps the stack's size" || bad "plain up keeps the stack's size"
+expect_no_out "plain up: no resize" "Resizing"
+reset_state; touch "$WORK/stack"
+run MOCK_SUCCEED_AT=1 -- up --cores 2 --memory 12
+expect_status "resize without --yes: exits 1" 1
+expect_out "resize: says what changes" "Resizing the desktop from 4 cores and 24 GB to 2 cores and 12 GB"
+expect_out "resize: says files stay" "Your files and installed apps stay"
+[ "$(calls 'create-apply-job')" = 0 ] && ok "resize: nothing applied when cancelled" || bad "resize: nothing applied when cancelled"
+run MOCK_SUCCEED_AT=1 -- up --cores 2 --memory 12 --yes
+expect_status "resize with --yes: exits 0" 0
+[ "$(last_vars update | jq -c '{ocpus, memory_in_gbs}')" = '{"ocpus":"2","memory_in_gbs":"12"}' ] &&
+  ok "resize: sends the new size" || bad "resize: sends the new size"
+for b in "--cores 5" "--cores 0" "--memory 4" "--memory 25" "--memory 12.5" "--cores"; do
+  reset_state
+  # shellcheck disable=SC2086 # split on purpose
+  run MOCK_SUCCEED_AT=1 -- up $b
+  if [ "$STATUS" = 1 ] && [ ! -s "$WORK/calls.log" ]; then ok "rejects '$b' before calling OCI"; else bad "rejects '$b' before calling OCI"; fi
+done
+
+echo "up: browser login (no 'user' in the profile)"
+cp "$WORK/home/.oci/config" "$WORK/config.apikey"
+# A session token whose payload is {"sub":"ocid1.user.oc1..u"}; header and signature don't matter here.
+printf 'eyJhbGciOiJSUzI1NiJ9.%s.c2ln\n' "$(printf '{"sub":"ocid1.user.oc1..u"}' | base64 | tr -d '=\n' | tr '/+' '_-')" \
+  >"$WORK/home/.oci/token"
+printf '[DEFAULT]\ntenancy=ocid1.tenancy.oc1..t\nregion=us-phoenix-1\nkey_file=~/.oci/k.pem\nsecurity_token_file=~/.oci/token\n' \
+  >"$WORK/home/.oci/config"
+reset_state
+run MOCK_SUCCEED_AT=1 -- up
+expect_out "finds the alert email from the session token" "Spend alerts go to tester@example.com"
+rm -f "$WORK/home/.oci/token"
+reset_state
+run MOCK_SUCCEED_AT=1 -- up
+expect_out "no token file: says alerts are off" "spend alerts are off"
+mv "$WORK/config.apikey" "$WORK/home/.oci/config"
+
+echo "up: bigger than the free size"
+reset_state
+run MOCK_SUCCEED_AT=1 -- up --cores 3 --memory 18
+expect_out "says it costs money" "EXTRA CHARGES: 3 cores and 18 GB"
+expect_out "says when billing starts" "every hour past 500 a month"
+expect_out "says the all-month cost" "about \$13 a month if it is left on all month"
+expect_out "reminds at the end" "Reminder: this desktop's size is billed for every hour past 500 a month"
+reset_state
+run MOCK_SUCCEED_AT=1 -- up --cores 4 --memory 24
+expect_out "4/24: about \$27 all month, free for 375 hours" "every hour past 375 a month that"
+
+echo "box.conf: company VPN only"
+printf '#!/bin/bash\necho 203.0.113.9\n' >"$WORK/bin/curl"
+chmod +x "$WORK/bin/curl"
+printf '# company settings\nALLOW_ONLY_FROM = 203.0.113.9\n' >"$WORK/box.conf"
+printf '#!/bin/bash\nexit 0\n' >"$WORK/bin/ssh" # never reach out for real
+chmod +x "$WORK/bin/ssh"
+reset_state
+run BOX_CONF="$WORK/box.conf" MOCK_SUCCEED_AT=1 -- up
+expect_status "up: exits 0" 0
+[ "$(last_vars create | jq -c '{allowed_ssh_cidr, allowed_rdp_cidrs}')" = '{"allowed_ssh_cidr":"203.0.113.9/32","allowed_rdp_cidrs":"203.0.113.9"}' ] &&
+  ok "up: SSH and Remote Desktop only from the VPN" || bad "up: SSH and Remote Desktop only from the VPN"
+expect_out "up: says so" "Only the company VPN (203.0.113.9) can reach this desktop"
+for opt in "--rdp-allow me" "--rdp-allow none" "--lock-ip"; do
+  reset_state
+  # shellcheck disable=SC2086 # split on purpose
+  run BOX_CONF="$WORK/box.conf" MOCK_SUCCEED_AT=1 -- up $opt
+  if [ "$STATUS" = 1 ] && [ ! -s "$WORK/calls.log" ]; then ok "refuses '$opt' before calling OCI"; else bad "refuses '$opt' before calling OCI"; fi
+done
+expect_out "says why" "only lets the company VPN (203.0.113.9"
+run BOX_CONF="$WORK/box.conf" -- ssh true
+expect_no_out "on the VPN: no VPN error" "not on the company VPN"
+printf '#!/bin/bash\necho 198.51.100.23\n' >"$WORK/bin/curl"
+for c in connect ssh; do
+  run BOX_CONF="$WORK/box.conf" -- $c
+  expect_status "$c off the VPN: exits 1" 1
+  expect_out "$c off the VPN: says so" "You're not on the company VPN: your IP is 198.51.100.23"
+done
+printf 'ALLOW_ONLY_FROM=203.0.113.0/16\n' >"$WORK/box.conf"
+run BOX_CONF="$WORK/box.conf" -- status
+expect_status "bad ALLOW_ONLY_FROM: exits 1" 1
+expect_out "bad ALLOW_ONLY_FROM: says so" "ALLOW_ONLY_FROM in"
+printf 'ALLOW_ONLY_FROM=198.51.0.0/16\n' >"$WORK/box.conf"
+run BOX_CONF="$WORK/box.conf" -- ssh true
+expect_no_out "range: an IP inside it counts as on the VPN" "not on the company VPN"
+rm -f "$WORK/bin/curl" "$WORK/bin/ssh" "$WORK/box.conf"
+
 echo "OCI CLI errors"
 printf '#!/bin/bash\necho "ERROR: This CLI session has expired, so it cannot currently be used to run commands"\necho "Abort: " >&2\nexit 1\n' >"$WORK/bin/oci"
 run -- connect
@@ -143,7 +244,20 @@ expect_out "no changes: says it matches" "Your desktop already matches"
 run MOCK_PLAN_STATE=FAILED MOCK_LOG_FILE="$ROOT/tests/fixtures/plan-no-changes.log" -- plan
 expect_status "failed plan: exits 1" 1
 expect_out "failed plan: says so" "Plan failed (job jobP)"
+run MOCK_STACK_OCPUS=2 MOCK_STACK_MEMORY=12 MOCK_LOG_FILE="$ROOT/tests/fixtures/plan-no-changes.log" -- plan
 last_vars update >/dev/null 2>&1 && bad "plan keeps the stack's variables" || ok "plan keeps the stack's variables"
+rm -f "$WORK/calls.log"
+run MOCK_LOG_FILE="$ROOT/tests/fixtures/plan-no-changes.log" -- plan
+[ "$(last_vars update | jq -c '{ocpus, memory_in_gbs}')" = '{"ocpus":"4","memory_in_gbs":"24"}' ] &&
+  ok "plan: old stack gets its real size written in" || bad "plan: old stack gets its real size written in"
+rm -f "$WORK/calls.log"
+run MOCK_LOG_FILE="$ROOT/tests/fixtures/plan-changes.log" -- plan --cores 2 --memory 12
+expect_out "plan --cores: says it previews" "Previewing 2 cores and 12 GB (now 4 cores and 24 GB; not saved)"
+[ "$(grep -c 'stack update' "$WORK/calls.log")" = 2 ] && ok "plan --cores: puts the size back" || bad "plan --cores: puts the size back"
+[ "$(last_vars update | jq -r .ocpus)" = 4 ] && ok "plan --cores: stack ends at its old size" || bad "plan --cores: stack ends at its old size"
+expect_out "plan --cores: points to the matching up" "'./box up --cores 2 --memory 12' applies this plan"
+run MOCK_PLAN_STATE=FAILED MOCK_LOG_FILE="$ROOT/tests/fixtures/plan-no-changes.log" -- plan --cores 2
+[ "$(last_vars update | jq -r .ocpus)" = 4 ] && ok "failed plan --cores: still puts the size back" || bad "failed plan --cores: still puts the size back"
 
 echo "status"
 run MOCK_VM_STATE=STOPPED -- status

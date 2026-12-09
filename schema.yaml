@@ -19,7 +19,7 @@ variableGroups:
       - allowed_ssh_cidr
       - allowed_rdp_cidrs
 
-  - title: "Machine size (defaults use the full Always Free allowance)"
+  - title: "Machine size (defaults use the full Always Free allowance: 2 OCPUs, 12 GB)"
     variables:
       - instance_name
       - ocpus
@@ -69,12 +69,14 @@ variables:
   ocpus:
     type: integer
     title: "OCPUs"
+    description: "Always Free covers 2 running all month. Up to 4 works on an upgraded account, where the extra is billed."
     minimum: 1
     maximum: 4
 
   memory_in_gbs:
     type: integer
     title: "Memory (GB)"
+    description: "Always Free covers 12 GB running all month. Up to 24 works on an upgraded account, where the extra is billed."
     minimum: 6
     maximum: 24
 

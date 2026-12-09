@@ -24,6 +24,8 @@ RDP_PORT=${BOX_RDP_PORT:-13389}
 OCI_CONFIG=${OCI_CLI_CONFIG_FILE:-$HOME/.oci/config}
 OCI_PROFILE=${OCI_CLI_PROFILE:-DEFAULT}
 STACK_FILES="*.tf cloud-init.yaml.tftpl schema.yaml scripts"
+# Optional company settings committed next to box (see box.conf.example), e.g. in a copy for a team.
+BOX_CONF=${BOX_CONF:-$ROOT/box.conf}
 
 # ------------------------------------------------------------------ helpers
 
@@ -35,6 +37,48 @@ die() {
 }
 
 need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is not installed. $2"; }
+
+# Value of KEY=value in box.conf (no quotes needed; # starts a comment line). Empty if not set.
+conf_value() {
+  [ -f "$BOX_CONF" ] || return 0
+  awk -v key="$1" -F= '
+    /^[ \t]*#/ { next }
+    { k = $1; gsub(/[ \t]/, "", k) }
+    k == key { v = substr($0, index($0, "=") + 1); gsub(/^[ \t"]+|[ \t"\r]+$/, "", v); print v; exit }' "$BOX_CONF"
+}
+
+# ALLOW_ONLY_FROM in box.conf: the one IP or range (the company VPN) that may reach the desktop,
+# for SSH and Remote Desktop alike. When it is set, --rdp-allow and --lock-ip are refused.
+load_conf() {
+  ALLOW_ONLY_FROM=$(conf_value ALLOW_ONLY_FROM)
+  [ -z "$ALLOW_ONLY_FROM" ] || valid_rdp_cidr "$ALLOW_ONLY_FROM" ||
+    die "ALLOW_ONLY_FROM in $BOX_CONF isn't an IPv4 address or a range of /16 or narrower (like 203.0.113.7 or 198.51.100.0/24)."
+}
+
+# True if IPv4 address $1 is inside $2 (an address or a range).
+ip_in() {
+  local ip=$1 net=${2%/*} bits=32 a b c d n m
+  case $2 in */*) bits=${2#*/} ;; esac
+  IFS=. read -r a b c d <<<"$ip"
+  n=$((a << 24 | b << 16 | c << 8 | d))
+  IFS=. read -r a b c d <<<"$net"
+  m=$((a << 24 | b << 16 | c << 8 | d))
+  [ $(((n ^ m) >> (32 - bits))) -eq 0 ]
+}
+
+# With ALLOW_ONLY_FROM set, stop early with a clear message when this computer isn't on the VPN
+# (otherwise SSH just times out).
+require_vpn() {
+  [ -n "$ALLOW_ONLY_FROM" ] || return 0
+  local ip
+  ip=$(my_ip) || true
+  grep -qE '^[0-9]+(\.[0-9]+){3}$' <<<"$ip" || {
+    warn "Couldn't check your public IP; trying anyway. The desktop only accepts $ALLOW_ONLY_FROM (the company VPN)."
+    return 0
+  }
+  ip_in "$ip" "$ALLOW_ONLY_FROM" ||
+    die "You're not on the company VPN: your IP is $ip, and the desktop only accepts $ALLOW_ONLY_FROM. Connect to the VPN and try again."
+}
 
 # Read a key from the active profile in ~/.oci/config.
 config_value() {
@@ -112,6 +156,7 @@ ssh_key() {
 }
 
 ssh_opts() {
+  require_vpn
   SSH_OPTS=(-i "$(ssh_key)" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
     -o "UserKnownHostsFile=$STATE_DIR/known_hosts" -o ServerAliveInterval=30 -o ConnectTimeout=10
     -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$STATE_DIR/cm-%C")
@@ -179,6 +224,62 @@ find_stack() {
     --lifecycle-state ACTIVE --all | items | jq -r '.[0].id // empty'
 }
 
+# Desktop size to send to the stack, as {"ocpus": "2", "memory_in_gbs": "12"}: --cores/--memory
+# ($2/$3) when given, otherwise what the stack ($1, its variables as JSON) already has. Stacks made
+# before the default became 2 cores/12 GB have no size set and run 4/24, so that is what they keep.
+# With no stack and nothing given it is {} and Terraform's defaults apply.
+desktop_size() {
+  jq -nc --arg s "$1" --arg c "$2" --arg m "$3" '
+    (if $s == "" then null else ($s | fromjson) end) as $s
+    | def pick($given; $key; $old): if $given != "" then $given elif $s == null then null else ($s[$key] // $old | tostring) end;
+    {ocpus: pick($c; "ocpus"; 4), memory_in_gbs: pick($m; "memory_in_gbs"; 24)}
+    | with_entries(select(.value != null))'
+}
+
+size_text() { jq -r '"\(.ocpus // "2") cores and \(.memory_in_gbs // "12") GB"' <<<"$1"; }
+
+# Always Free covers 1,500 OCPU-hours and 9,000 GB-hours of A1 a month: 2 cores and 12 GB all month.
+over_free() { jq -e '((.ocpus // "2") | tonumber) > 2 or ((.memory_in_gbs // "12") | tonumber) > 12' <<<"$1" >/dev/null; }
+
+# Hours a month the size in $1 stays free, and the extra cost (USD list price) if it runs all month.
+free_hours_and_cost() {
+  jq -r '((.ocpus // "2") | tonumber) as $c | ((.memory_in_gbs // "12") | tonumber) as $m
+    | ([1500 / $c, 9000 / $m, 730] | min | floor) as $h
+    | ([0, $c * 730 - 1500] | max) * 0.01 + ([0, $m * 730 - 9000] | max) * 0.0015
+    | "\($h) \(. + 0.5 | floor)"' <<<"$1"
+}
+
+warn_over_free() {
+  over_free "$1" || return 0
+  local hours cost
+  read -r hours cost <<<"$(free_hours_and_cost "$1")"
+  warn "EXTRA CHARGES: $(size_text "$1") is more than Oracle's Always Free allowance (2 cores and 12 GB)."
+  warn "  On an upgraded account, Oracle bills the card on the account for every hour past $hours a month that"
+  warn "  this desktop runs: about \$$cost a month if it is left on all month. Stopped hours are free."
+  warn "  A free (not upgraded) account can't run this size at all."
+  warn "  To stay free, use the default size: ./box up --cores 2 --memory 12"
+}
+
+# Check --cores/--memory values before anything slow happens.
+check_size() {
+  case $1 in '' | [1-4]) ;; *) die "--cores takes 1 to 4." ;; esac
+  case $2 in '') ;; *[!0-9]* | 0*) die "--memory takes a whole number of GB from 6 to 24." ;; *)
+    [ "$2" -ge 6 ] && [ "$2" -le 24 ] || die "--memory takes a whole number of GB from 6 to 24." ;;
+  esac
+}
+
+# The user OCID in a browser login's session token (its "sub" claim), for profiles without 'user'.
+token_user() {
+  local f p
+  f=$(config_value security_token_file)
+  f=${f/#\~/$HOME}
+  [ -n "$f" ] && [ -f "$f" ] || return 0
+  p=$(cut -d. -f2 "$f" | tr '_-' '/+')
+  while [ $((${#p} % 4)) -ne 0 ]; do p="$p="; done
+  { printf '%s' "$p" | base64 -d 2>/dev/null || printf '%s' "$p" | base64 -D 2>/dev/null; } |
+    jq -r '.sub // empty' 2>/dev/null || true
+}
+
 # Zip the Terraform stack into $1.
 build_zip() {
   rm -f "$1"
@@ -221,9 +322,13 @@ plan_summary() {
 
 cmd_up() {
   local email=${BOX_EMAIL:-} lock_ip=false keep_trying=false key="" rdp_allow="" rdp_allow_given=false
+  local cores="" memory="" yes=false
   while [ $# -gt 0 ]; do
     case $1 in
       --email) email=$2; shift 2 ;;
+      --cores) cores=${2:-}; [ -n "$cores" ] || die "--cores takes 1 to 4."; shift 2 ;;
+      --memory) memory=${2:-}; [ -n "$memory" ] || die "--memory takes a whole number of GB from 6 to 24."; shift 2 ;;
+      --yes) yes=true; shift ;;
       --rdp-allow) rdp_allow=${2:-}; rdp_allow_given=true; shift $(($# > 1 ? 2 : 1)) ;;
       --ssh-key) key=$2; shift 2 ;;
       --lock-ip) lock_ip=true; shift ;;
@@ -232,7 +337,12 @@ cmd_up() {
     esac
   done
 
-  # Check the allowlist before anything slow happens.
+  # Check the size and allowlist before anything slow happens.
+  check_size "$cores" "$memory"
+  if [ -n "$ALLOW_ONLY_FROM" ]; then
+    [ "$rdp_allow_given" = false ] && [ "$lock_ip" = false ] ||
+      die "This copy of box only lets the company VPN ($ALLOW_ONLY_FROM, set in $BOX_CONF) reach the desktop, so --rdp-allow and --lock-ip are off."
+  fi
   if [ "$rdp_allow_given" = true ]; then
     rdp_allow=$(expand_rdp_allow "$rdp_allow") || exit 1
   fi
@@ -257,13 +367,16 @@ cmd_up() {
   # Spend alerts go to your OCI user's email unless you pass --email.
   local user
   user=$(config_value user)
+  [ -n "$user" ] || user=$(token_user) # browser logins keep it in their session token
   if [ -z "$email" ] && [ -n "$user" ]; then
     email=$(ocx iam user get --user-id "$user" 2>/dev/null | jq -r '.data.email // empty' || true)
   fi
   if [ -n "$email" ]; then log "Spend alerts go to $email"; else warn "No email found: spend alerts are off. Pass --email you@example.com to turn them on."; fi
 
   local cidr=0.0.0.0/0
-  if [ "$lock_ip" = true ]; then
+  if [ -n "$ALLOW_ONLY_FROM" ]; then
+    case $ALLOW_ONLY_FROM in */*) cidr=$ALLOW_ONLY_FROM ;; *) cidr=$ALLOW_ONLY_FROM/32 ;; esac
+  elif [ "$lock_ip" = true ]; then
     cidr="$(my_ip)/32" || die "Couldn't detect your public IP."
     log "SSH will only accept connections from $cidr (run './box up --lock-ip' again if your IP changes)"
   fi
@@ -279,14 +392,39 @@ cmd_up() {
 
   stack_id=$(find_stack)
 
-  # Direct Remote Desktop allowlist: the new one if given, otherwise whatever the stack has now,
-  # so a plain './box up' never closes (or opens) Remote Desktop by surprise.
-  if [ "$rdp_allow_given" = false ] && [ -n "$stack_id" ]; then
-    rdp_allow=$(ocx resource-manager stack get --stack-id "$stack_id" | jq -r '.data.variables.allowed_rdp_cidrs // empty')
+  local stack_vars=""
+  if [ -n "$stack_id" ]; then
+    stack_vars=$(ocx resource-manager stack get --stack-id "$stack_id" | jq -c '.data.variables // {}')
+  fi
+
+  # Direct Remote Desktop allowlist: the company VPN when box.conf sets it; otherwise the new one if
+  # given, or whatever the stack has now, so a plain './box up' never closes (or opens) it by surprise.
+  if [ -n "$ALLOW_ONLY_FROM" ]; then
+    rdp_allow=$ALLOW_ONLY_FROM
+    log "Only the company VPN ($ALLOW_ONLY_FROM) can reach this desktop, for SSH and Remote Desktop."
+  elif [ "$rdp_allow_given" = false ] && [ -n "$stack_id" ]; then
+    rdp_allow=$(jq -r '.allowed_rdp_cidrs // empty' <<<"$stack_vars")
   fi
   if [ -n "$rdp_allow" ]; then
     log "Remote Desktop will also accept direct connections from: $rdp_allow"
   fi
+
+  # Size: the new one if given, otherwise the stack's, so a plain './box up' never resizes.
+  local size now_size
+  size=$(desktop_size "$stack_vars" "$cores" "$memory")
+  if [ -n "$stack_id" ]; then
+    now_size=$(desktop_size "$stack_vars" "" "")
+    if [ "$size" != "$now_size" ]; then
+      log "Resizing the desktop from $(size_text "$now_size") to $(size_text "$size")."
+      if [ "$yes" = false ]; then
+        warn "Oracle restarts the desktop to resize it (a few minutes). Your files and installed apps stay;"
+        warn "apps open on the desktop are closed, and unsaved work in them is lost."
+        ask_continue
+      fi
+    fi
+  fi
+  log "Desktop size: $(size_text "$size")"
+  warn_over_free "$size"
 
   local base_vars
   base_vars=$(jq -nc \
@@ -299,6 +437,7 @@ cmd_up() {
       instance_name: $name, budget_alert_email: $email,
       timezone: $tz, extra_packages: $extra, install_libreoffice: $office, ubuntu_version: $ubuntu}
      | with_entries(select(.value != "" or .key == "allowed_rdp_cidrs"))')
+  base_vars=$(jq -c --argjson size "$size" '. + $size' <<<"$base_vars")
 
   while true; do
     local ad=0
@@ -322,6 +461,9 @@ cmd_up() {
         require_ip
         log "Desktop is up at $IP. First-boot setup takes 15-25 minutes."
         log "Next: ./box connect"
+        if over_free "$size"; then
+          warn "Reminder: this desktop's size is billed for every hour past $(free_hours_and_cost "$size" | cut -d' ' -f1) a month that it runs."
+        fi
         if [ -n "$rdp_allow" ]; then
           log "From $rdp_allow you can also point Remote Desktop straight at $IP (user ubuntu), no tunnel needed."
         fi
@@ -437,19 +579,51 @@ cmd_ssh() {
 }
 
 cmd_plan() {
+  local cores="" memory=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --cores) cores=${2:-}; [ -n "$cores" ] || die "--cores takes 1 to 4."; shift 2 ;;
+      --memory) memory=${2:-}; [ -n "$memory" ] || die "--memory takes a whole number of GB from 6 to 24."; shift 2 ;;
+      *) die "Unknown option for 'plan': $1" ;;
+    esac
+  done
+  check_size "$cores" "$memory"
+
   init_context
   local stack_id job_id zip="$STATE_DIR/stack.zip"
   stack_id=$(find_stack)
   [ -n "$stack_id" ] || die "No stack named '$STACK_NAME' in $HOME_REGION yet. Run './box up' to create the desktop."
 
-  # Plan against the Terraform in this folder, with the variables the stack already has.
+  # Plan against the Terraform in this folder, with the variables the stack already has. Stacks
+  # made before the 2-core default get their real size (4/24) written in, so the plan doesn't show
+  # a resize that './box up' wouldn't make. --cores/--memory are planned, then put back.
+  local stack_vars keep want now_size size
+  stack_vars=$(ocx resource-manager stack get --stack-id "$stack_id" | jq -c '.data.variables // {}')
+  now_size=$(desktop_size "$stack_vars" "" "")
+  size=$(desktop_size "$stack_vars" "$cores" "$memory")
+  keep=$(jq -c --argjson s "$now_size" '. + $s' <<<"$stack_vars")
+  want=$(jq -c --argjson s "$size" '. + $s' <<<"$stack_vars")
   build_zip "$zip"
-  log "Uploading your local Terraform to the stack (its variables stay as they are)"
-  ocx resource-manager stack update --stack-id "$stack_id" --config-source "$zip" \
-    --force --wait-for-state ACTIVE >/dev/null
+  if [ "$want" = "$stack_vars" ]; then
+    log "Uploading your local Terraform to the stack (its variables stay as they are)"
+    ocx resource-manager stack update --stack-id "$stack_id" --config-source "$zip" \
+      --force --wait-for-state ACTIVE >/dev/null
+  else
+    log "Uploading your local Terraform to the stack"
+    ocx resource-manager stack update --stack-id "$stack_id" --config-source "$zip" \
+      --variables "$want" --force --wait-for-state ACTIVE >/dev/null
+  fi
+  [ "$size" = "$now_size" ] || log "Previewing $(size_text "$size") (now $(size_text "$now_size"); not saved)"
+  warn_over_free "$size"
 
   log "Planning (1-2 minutes). Nothing on the desktop changes..."
-  if ! job_id=$(run_job plan "$stack_id"); then
+  local planned=true
+  job_id=$(run_job plan "$stack_id") || planned=false
+  if [ "$want" != "$keep" ]; then
+    ocx resource-manager stack update --stack-id "$stack_id" --variables "$keep" \
+      --force --wait-for-state ACTIVE >/dev/null
+  fi
+  if [ "$planned" = false ]; then
     [ -n "$job_id" ] || exit 1
     job_log "$job_id" | tail -n 30 >&2
     die "Plan failed (job $job_id). Full log: oci resource-manager job get-job-logs-content --job-id $job_id"
@@ -459,7 +633,9 @@ cmd_plan() {
   plan=$(job_log "$job_id" | plan_summary)
   if [ -n "$plan" ]; then echo "$plan"; else job_log "$job_id" | tail -n 40; fi
   case $plan in
-    *"Terraform will perform"*) log "Nothing was changed. './box up' applies this plan." ;;
+    *"Terraform will perform"*)
+      if [ "$size" = "$now_size" ]; then log "Nothing was changed. './box up' applies this plan."
+      else log "Nothing was changed. './box up${cores:+ --cores $cores}${memory:+ --memory $memory}' applies this plan."; fi ;;
     *"Changes to Outputs"*) log "Only output values differ; nothing on the desktop would change." ;;
     *"No changes."*) log "Your desktop already matches this Terraform." ;;
   esac
@@ -478,13 +654,17 @@ if systemctl is-enabled --quiet xrdp 2>/dev/null; then systemctl restart xrdp; f
 EOF
 }
 
-confirm_close() {
-  [ "${1:-}" = "--yes" ] && return 0
-  warn "This closes your desktop session. Apps open on the desktop are closed, and unsaved work in them is lost."
+ask_continue() {
   printf 'Continue? [y/N] ' >&2
   local answer
   read -r answer || true # end of input counts as "no"
   case $answer in y | Y | yes) ;; *) die "Cancelled." ;; esac
+}
+
+confirm_close() {
+  [ "${1:-}" = "--yes" ] && return 0
+  warn "This closes your desktop session. Apps open on the desktop are closed, and unsaved work in them is lost."
+  ask_continue
 }
 
 cmd_reset() {
@@ -542,6 +722,10 @@ usage() {
   cat <<'EOF'
 
 Options for 'up':
+  --cores 2 --memory 12     desktop size (default 2 cores, 12 GB: Oracle's Always Free allowance;
+                            up to 4 and 24, billed beyond the allowance). Resizing restarts the
+                            desktop and keeps your files; it asks first unless you add --yes.
+                            Kept as it is when you leave it out. 'plan' takes them too, to preview.
   --email you@example.com   where spend alerts go (default: your OCI user's email)
   --lock-ip                 only accept SSH from your current public IP
   --keep-trying             if Oracle has no free capacity, retry every 10 minutes
@@ -550,11 +734,15 @@ Options for 'up':
                             (no tunnel); 'me' is your current IP, 'none' turns it off.
                             Kept as it is when you leave it out.
 
+Company settings: box.conf next to box (see box.conf.example), e.g. ALLOW_ONLY_FROM=<VPN IP>.
+
 Environment: OCI_CLI_PROFILE, BOX_COMPARTMENT_OCID, BOX_INSTANCE_NAME, BOX_RDP_PORT,
              BOX_UBUNTU_VERSION (default: latest), BOX_TIMEZONE, BOX_EXTRA_PACKAGES,
              BOX_INSTALL_LIBREOFFICE=false
 EOF
 }
+
+load_conf
 
 case "${1:-}" in
   up) shift; cmd_up "$@" ;;

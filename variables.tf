@@ -64,24 +64,24 @@ variable "instance_name" {
 }
 
 variable "ocpus" {
-  description = "Ampere A1 OCPUs. Always Free covers 4 in total across all A1 VMs."
+  description = "Ampere A1 OCPUs (cores). Always Free covers 1,500 OCPU-hours a month across all A1 VMs: 2 OCPUs running all month. More is billed on an upgraded account and refused on a free one."
   type        = number
-  default     = 4
+  default     = 2
 
   validation {
     condition     = var.ocpus >= 1 && var.ocpus <= 4
-    error_message = "Use 1 to 4 OCPUs to stay within the Always Free allowance."
+    error_message = "Use 1 to 4 OCPUs. Always Free covers 2 running all month; above that it is billed."
   }
 }
 
 variable "memory_in_gbs" {
-  description = "Memory in GB. Always Free covers 24 GB in total across all A1 VMs."
+  description = "Memory in GB. Always Free covers 9,000 GB-hours a month across all A1 VMs: 12 GB running all month. More is billed on an upgraded account and refused on a free one."
   type        = number
-  default     = 24
+  default     = 12
 
   validation {
     condition     = var.memory_in_gbs >= 6 && var.memory_in_gbs <= 24
-    error_message = "Use 6 to 24 GB to stay within the Always Free allowance (GNOME needs at least ~6 GB to be comfortable)."
+    error_message = "Use 6 to 24 GB (GNOME needs at least ~6 GB to be comfortable). Always Free covers 12 GB running all month; above that it is billed."
   }
 }
 
