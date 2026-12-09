@@ -24,9 +24,34 @@ variable "ssh_public_key" {
 }
 
 variable "allowed_ssh_cidr" {
-  description = "Who may reach SSH (port 22). Use your office/home IP as x.x.x.x/32 for best security. Remote desktop is only reachable through an SSH tunnel."
+  description = "Who may reach SSH (port 22). Use your office/home IP as x.x.x.x/32 for best security."
   type        = string
   default     = "0.0.0.0/0"
+}
+
+variable "allowed_rdp_cidrs" {
+  description = "IPs or ranges that may connect to Remote Desktop (port 3389) directly, without an SSH tunnel, separated by commas, e.g. \"203.0.113.10, 198.51.100.0/24\". A plain IP means just that address. Leave empty to reach Remote Desktop only through the SSH tunnel."
+  type        = string
+  default     = ""
+
+  validation {
+    # An allowlist, not a way to open RDP to everyone: IPv4 only, nothing wider than a /16, and
+    # written canonically (198.51.100.0/24, not 198.51.100.7/24, which reads like one address).
+    # box checks the same rules in valid_rdp_cidr.
+    # Terraform 1.5 (what Resource Manager runs) doesn't short-circuit && or ||, so every part
+    # must be safe to evaluate: "${c}/32" gives a plain IP a /32 without a conditional.
+    condition = alltrue([
+      for c in [for s in split(",", var.allowed_rdp_cidrs) : trimspace(s) if trimspace(s) != ""] :
+      try(
+        length(split("/", c)) <= 2 && !strcontains(c, ":") &&
+        cidrhost("${split("/", c)[0]}/${split("/", "${c}/32")[1]}", 0) == split("/", c)[0] &&
+        tonumber(split("/", "${c}/32")[1]) >= 16 &&
+        tostring(tonumber(split("/", "${c}/32")[1])) == split("/", "${c}/32")[1],
+        false
+      )
+    ])
+    error_message = "Use IPv4 addresses, or ranges of /16 or narrower written like 198.51.100.0/24, separated by commas, e.g. \"203.0.113.10, 198.51.100.0/24\"."
+  }
 }
 
 # ---- Machine size (defaults = the full Always Free allowance) ----

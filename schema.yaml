@@ -1,8 +1,8 @@
 # Form shown by OCI Resource Manager when someone creates a stack from this zip.
 title: "Team Ubuntu desktop (Always Free)"
-description: "Ubuntu 24.04 GNOME desktop on an Ampere A1 VM with Chrome, Claude Desktop, VLC, Python 3.12, Node 24 and LibreOffice. Reach it with Remote Desktop over an SSH tunnel."
+description: "Ubuntu 24.04 GNOME desktop on an Ampere A1 VM with Chrome, Claude Desktop, VLC, Python 3.12, Node 24 and LibreOffice. Reach it with Remote Desktop over an SSH tunnel, or directly from IPs you allow."
 schemaVersion: 1.1.0
-version: "20261204"
+version: "20261209"
 locale: "en"
 
 variableGroups:
@@ -17,6 +17,7 @@ variableGroups:
       - compartment_ocid
       - ssh_public_key
       - allowed_ssh_cidr
+      - allowed_rdp_cidrs
 
   - title: "Machine size (defaults use the full Always Free allowance)"
     variables:
@@ -55,6 +56,11 @@ variables:
     title: "Allowed SSH source"
     description: "0.0.0.0/0 allows any IP (key login only). Use your own IP as x.x.x.x/32 to lock it down."
     required: true
+
+  allowed_rdp_cidrs:
+    type: string
+    title: "Allow Remote Desktop directly from"
+    description: "IPs, or ranges of /16 or narrower, that may connect to Remote Desktop without an SSH tunnel, separated by commas, e.g. 203.0.113.10, 198.51.100.0/24. Leave empty to use only the SSH tunnel."
 
   instance_name:
     type: string

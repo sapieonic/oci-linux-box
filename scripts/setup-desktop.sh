@@ -154,7 +154,9 @@ EOF
 
   # xrdp only rejoins a running session when the colour depth matches, and clients sometimes
   # ask for 32-bit. Capping everything at 24-bit means every reconnect finds your session.
-  sed -i 's/^max_bpp=.*/max_bpp=24/' /etc/xrdp/xrdp.ini
+  # Remote Desktop can be reachable from the internet (allowed_rdp_cidrs), so accept TLS only,
+  # never RDP's old built-in encryption.
+  sed -i -e 's/^max_bpp=.*/max_bpp=24/' -e 's/^security_layer=.*/security_layer=tls/' /etc/xrdp/xrdp.ini
 
   # Restarting also restarts xrdp-sesman, so run this only when no desktop session is open
   # (first boot, or after 'box update' has closed it).
@@ -165,6 +167,11 @@ configure_gnome_rdp() {
   # Remote Login mode: each RDP connection gets the GDM login screen and its own
   # headless GNOME session, so nobody needs to be logged in on the VM.
   dpkg -s gnome-remote-desktop >/dev/null 2>&1 || return 1
+  # A desktop upgraded from 24.04 still has xrdp, which holds port 3389 and can only start
+  # Xorg sessions, which GNOME no longer has. Hand the port to GNOME Remote Desktop.
+  if systemctl list-unit-files xrdp.service >/dev/null 2>&1; then
+    systemctl disable --now xrdp xrdp-sesman 2>/dev/null || true
+  fi
   local dir=/var/lib/gnome-remote-desktop
   install -d -o gnome-remote-desktop -g gnome-remote-desktop -m 0700 "$dir"
   if [ ! -f "$dir/rdp-tls.crt" ]; then
@@ -180,6 +187,42 @@ configure_gnome_rdp() {
     grdctl --system rdp enable &&
     systemctl restart gnome-remote-desktop.service
   # Login credentials are set by set-desktop-password.
+}
+
+# Ubuntu images on OCI ship a host firewall (iptables, saved in /etc/iptables/rules.v4) that
+# rejects everything but SSH. Let Remote Desktop's port through it. Who may actually reach the
+# port is decided by the VCN security list (allowed_rdp_cidrs in Terraform): with that empty,
+# 3389 stays closed to the internet. The SSH tunnel works either way.
+RDP_RULE="-p tcp -m state --state NEW -m tcp --dport 3389 -j ACCEPT"
+
+# Any rule that already lets 3389 in, however it was written (iptables-save and iptables-nft
+# can spell the state match differently).
+RDP_RULE_RE='-A INPUT .*--dport 3389( .*)? -j ACCEPT'
+
+# Add the RDP rule to a saved iptables rules file, just before INPUT's catch-all REJECT.
+add_rdp_rule_to_file() {
+  local file=$1
+  if [ ! -f "$file" ]; then
+    log "No $file: no saved host firewall, so nothing blocks 3389 after a reboot"
+    return 0
+  fi
+  grep -qE -- "$RDP_RULE_RE" "$file" && return 0
+  if ! grep -qE '^-A INPUT .*-j REJECT' "$file"; then
+    log "$file has no catch-all REJECT for INPUT: left as is"
+    return 0
+  fi
+  awk -v rule="-A INPUT $RDP_RULE" '!done && /^-A INPUT .*-j REJECT/ { print rule; done = 1 } { print }' \
+    "$file" >"$file.new" && cat "$file.new" >"$file" && rm -f "$file.new"
+}
+
+allow_rdp_in_firewall() {
+  add_rdp_rule_to_file "${IPTABLES_RULES:-/etc/iptables/rules.v4}" || return 1
+  command -v iptables >/dev/null 2>&1 || return 0
+  iptables -S INPUT | grep -qE -- "$RDP_RULE_RE" && return 0
+  local n
+  n=$(iptables -L INPUT --line-numbers -n | awk '$2 == "REJECT" { print $1; exit }')
+  # shellcheck disable=SC2086 # RDP_RULE is a list of iptables arguments
+  if [ -n "$n" ]; then iptables -I INPUT "$n" $RDP_RULE; else iptables -A INPUT $RDP_RULE; fi
 }
 
 password_helper_script() {
@@ -199,6 +242,9 @@ echo "ubuntu:$pw" | chpasswd
 # Given only the username, grdctl reads the password from stdin.
 if [ "$(cat /var/lib/desktop-setup/rdp-server 2>/dev/null)" = gnome ]; then
   printf '%s\n' "$pw" | grdctl --system rdp set-credentials ubuntu
+  # The running server keeps the credentials it started with ("Credentials are not set,
+  # denying client" until it restarts). Restarting ends any open remote session.
+  systemctl restart gnome-remote-desktop.service
 fi
 touch /var/lib/desktop-setup/password-set
 echo "Done. Log in to Remote Desktop as 'ubuntu' with this password."
@@ -255,18 +301,69 @@ EOF
 
 # ------------------------------------------------------------------ run
 
+# Record which RDP server this desktop uses. When it changes (a release upgrade from 24.04 to
+# 25.10+ moves from xrdp to GNOME Remote Desktop), the desktop password has to be set again:
+# GNOME Remote Desktop keeps its own copy, which xrdp never set.
+note_rdp_server() {
+  local state=$1 before
+  before=$(cat "$state/rdp-server" 2>/dev/null || true)
+  if [ -n "$before" ] && [ "$before" != "$RDP_SERVER" ]; then
+    log "Remote desktop moves from $before to $RDP_SERVER: set the desktop password again ('box connect' asks)"
+    rm -f "$state/password-set"
+  fi
+  echo "$RDP_SERVER" >"$state/rdp-server"
+}
+
+# True when setup last ran on another Ubuntu release, i.e. after a release upgrade.
+release_changed() {
+  local state=$1 before
+  before=$(cat "$state/release" 2>/dev/null || true)
+  if [ -n "$before" ]; then
+    [ "$before" != "$UBUNTU" ]
+    return
+  fi
+  # Desktops set up before the release was recorded: only the RDP server tells.
+  [ -f "$state/rdp-server" ] && [ "$(cat "$state/rdp-server")" != "$RDP_SERVER" ]
+}
+
+# After a release upgrade the desktop can need different packages or another RDP server
+# (24.04 -> 26.04 moves from xrdp to GNOME Remote Desktop). This runs setup again on the first
+# boot of the new release; on any other boot it does nothing.
+install_upgrade_check() {
+  cat >/etc/systemd/system/desktop-setup-after-upgrade.service <<'EOF'
+[Unit]
+Description=Run the desktop setup again after an Ubuntu release upgrade
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/setup-desktop.sh --if-release-changed
+StandardOutput=append:/var/log/desktop-setup.log
+StandardError=append:/var/log/desktop-setup.log
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload && systemctl enable desktop-setup-after-upgrade.service
+}
+
 main() {
   log "Desktop setup starting: Ubuntu $UBUNTU on $ARCH, remote desktop via $RDP_SERVER"
   mkdir -p "$STATE"
-  echo "$RDP_SERVER" >"$STATE/rdp-server"
+  note_rdp_server "$STATE"
   step "Node.js apt repo" add_node_repo
   step "Claude Desktop apt repo" add_claude_repo
   install_packages
   step "remote desktop ($RDP_SERVER)" configure_remote_desktop
+  step "firewall: allow Remote Desktop" allow_rdp_in_firewall
   step "password helper" install_password_helper
   step "Python / Node.js 24 versions" check_versions
   step "Google Chrome" install_chrome
   step "desktop defaults" set_desktop_defaults
+  step "re-run setup after release upgrades" install_upgrade_check
+  echo "$UBUNTU" >"$STATE/release"
 
   if [ ${#FAILED[@]} -eq 0 ]; then
     msg="Desktop setup finished OK at $(date '+%F %T')."
@@ -278,5 +375,18 @@ main() {
   log "DONE"
 }
 
-# Run only when executed (cloud-init, 'box update'), not when the tests source this file.
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi
+# Run only when executed (cloud-init, 'box update', the after-upgrade service), not when the
+# tests source this file.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  # One run at a time: the after-upgrade service, cloud-init and a manual re-run can overlap.
+  # A run that waited here re-checks the release below, so it skips work the other just did.
+  exec 9>/run/desktop-setup.lock
+  flock -w 3600 9 || { log "Another desktop setup run has held the lock for an hour: not starting"; exit 1; }
+  if [ "${1:-}" = --if-release-changed ]; then
+    release_changed "$STATE" || exit 0
+    log "Ubuntu was upgraded to $UBUNTU: running the desktop setup again"
+    # Without a status file, 'box connect' and 'box status' show this run's progress.
+    rm -f "$STATE/status"
+  fi
+  main
+fi

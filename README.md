@@ -40,6 +40,7 @@ Free ARM capacity is often short in busy regions. If every availability domain i
 `./box up --keep-trying` and it retries every 10 minutes until it gets a machine.
 
 Useful options: `--email you@example.com`, `--lock-ip` (only your current IP can reach SSH),
+`--rdp-allow me,203.0.113.7` (Remote Desktop without the tunnel, see below),
 `--ssh-key ~/.ssh/id_ed25519`. Run `./box help` for the full list.
 
 ## Use it
@@ -78,8 +79,38 @@ in the `box connect` terminal) and your apps keep running; `./box connect` takes
 them. If you ever can't get back in, run `./box reset` instead of rebooting the VM. Log out from
 inside the desktop only when you want to close everything.
 
-Remote desktop is never open to the internet. Only SSH (key login only) is, and the desktop
-travels inside that SSH connection.
+By default Remote Desktop is never open to the internet. Only SSH (key login only) is, and the
+desktop travels inside that SSH connection.
+
+### Connect without the tunnel (allowed IPs only)
+
+If you'd rather open Remote Desktop straight from your office or home, with no OCI CLI and no
+terminal left open, allow those IPs:
+
+```bash
+./box up --rdp-allow me,203.0.113.7,198.51.100.0/24   # 'me' = your current public IP
+```
+
+Or, in the OCI console, edit the stack, fill in **Allow Remote Desktop directly from**, and
+apply. Only port 3389 opens, and only for those addresses; everyone else is blocked by OCI's
+network before reaching the VM. Changing the list takes about 2 minutes and doesn't touch the VM
+or close your session.
+
+Then, from an allowed IP, add a PC in your Remote Desktop app with the VM's public IP
+(`./box status` or the stack's **Outputs** show it), user `ubuntu`. The first time, the app warns
+that the certificate isn't trusted: the desktop uses its own self-signed one. Accept it. On Ubuntu
+25.10+ with Windows App on Mac, also set `use redirection server name:i:1` in the connection's
+`.rdp` file, as in the console steps below.
+
+- **The password is now the only lock** for those addresses, and nothing slows down repeated
+  guesses, so make it long (16+ characters) and keep the list narrow: single IPs, or ranges
+  no wider than /16. Set it with `./box connect` once, or
+  `ssh -t ubuntu@<ip> sudo set-desktop-password`.
+- **Home IPs change.** If you can't connect any more, run `./box up --rdp-allow me` again.
+- `./box up` keeps the current list when you leave the option out; `--rdp-allow none` closes it.
+- Traffic is encrypted with TLS.
+- **Desktops made before this option existed** also need port 3389 opened in the VM's own
+  firewall once: run `./box update`.
 
 <details>
 <summary>Without the CLI: OCI console upload</summary>
@@ -87,10 +118,11 @@ travels inside that SSH connection.
 1. Build the zip with `./box zip` (needs only `zip` or `python3`, not the OCI CLI).
 2. In the OCI console, open **Developer Services → Resource Manager → Stacks → Create stack**,
    choose **My configuration → .Zip file** and upload `oci-desktop.zip`.
-3. Fill in the form (SSH public key, email for spend alerts), tick **Run apply**, click
-   **Create**.
+3. Fill in the form (SSH public key, email for spend alerts, and optionally the IPs allowed to
+   use Remote Desktop without a tunnel), tick **Run apply**, click **Create**.
 4. The job's **Outputs** tab has the commands to watch setup, set your password and open
-   the tunnel. Then connect Remote Desktop to `localhost:13389`, user `ubuntu`. On Ubuntu
+   the tunnel. Then connect Remote Desktop to `localhost:13389`, user `ubuntu` (or, from an
+   allowed IP, straight to the address in `remote_desktop_direct`). On Ubuntu
    25.10+ with Windows App on Mac, edit the connection's `.rdp` file and set
    `use redirection server name:i:1`, or the session closes right after you sign in.
 
@@ -136,8 +168,10 @@ being created again. Use `./box plan` to preview changes to that desktop.
 - **Ubuntu upgrades.** An existing desktop keeps the release it was created with; re-running
   `./box up` never rebuilds it. To move to a newer release, either run `./box down` and
   `./box up` (you lose what's on the disk), or upgrade in place with `sudo do-release-upgrade`.
-  Upgrading 24.04 to 26.04 in place swaps xrdp for GNOME Remote Desktop, which this setup
-  doesn't do for you.
+  After an in-place upgrade, the first boot of the new release re-runs the desktop setup by
+  itself (follow it with `./box status`). From 24.04 to 26.04 that swaps xrdp for GNOME Remote
+  Desktop, so set the password again (`./box connect` asks). Desktops made before 9 December
+  2026 need `./box update` once, before upgrading, to get this.
 - **Staying free.** One of these desktops uses the whole free ARM allowance. A second VM,
   or more than 200 GB of disk in total, costs money. The spend alert emails you if that
   ever happens.
@@ -150,7 +184,7 @@ Every pull request and push to `main` runs these in GitHub Actions; you can run 
 
 | Command | What it checks |
 | --- | --- |
-| `tests/check_terraform.sh` | `terraform fmt` and `validate` (CI uses 1.5.7, the version Resource Manager runs), the rendered cloud-init (valid YAML, under OCI's 32 KB limit), `schema.yaml` matching `variables.tf` |
+| `tests/check_terraform.sh` | `terraform fmt` and `validate` (CI uses 1.5.7, the version Resource Manager runs), the rendered cloud-init (valid YAML, under OCI's 32,000-byte metadata limit), `schema.yaml` matching `variables.tf` |
 | `shellcheck box scripts/setup-desktop.sh tests/*.sh tests/mock-oci` | Shell scripts |
 | `tests/box_test.sh` | `box` against a fake OCI CLI. CI also runs it with macOS's bash 3.2 (`BOX_BASH=/bin/bash`) |
 | `tests/setup_test.sh` | The setup script's logic: release → RDP server, package groups, apt fallback, password helper |
