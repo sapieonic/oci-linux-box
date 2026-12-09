@@ -46,8 +46,35 @@ config_value() {
     }' "$OCI_CONFIG"
 }
 
+login_expired() {
+  local region=${HOME_REGION:-$(config_value region)}
+  die "Your OCI login for profile [$OCI_PROFILE] has expired. Log in again, then re-run this command:
+
+      oci session authenticate --profile-name $OCI_PROFILE${region:+ --region $region}
+
+   Browser logins last about an hour. For a login that doesn't expire, set up an API key
+   with 'oci setup config'. To use another profile, set OCI_CLI_PROFILE."
+}
+
+# Run the OCI CLI and pass its JSON through. When it prints something that isn't JSON
+# (an expired login, a broken config), stop with a message instead of a jq parse error.
+# stdin is closed so an expired login can't stop at an invisible "re-authenticate?" prompt
+# (the CLI then prints "Abort:", which is dropped).
+oci_json() {
+  local out rc=0
+  out=$(oci "$@" </dev/null 2> >(grep -v '^Abort: *$' >&2)) || rc=$?
+  if [ -n "$out" ] && jq empty >/dev/null 2>&1 <<<"$out"; then
+    printf '%s\n' "$out"
+    return "$rc"
+  fi
+  [ -z "$out" ] && [ "$rc" -eq 0 ] && return 0
+  case $out in *"session has expired"* | *"session is expired"*) login_expired ;; esac
+  [ -z "$out" ] || printf '%s\n' "$out" >&2
+  die "The OCI command 'oci $1 $2 ...' failed. Check that 'oci iam region list' works with profile [$OCI_PROFILE]."
+}
+
 # All OCI calls go to the home region: Always Free resources only exist there.
-ocx() { oci --region "$HOME_REGION" "$@"; }
+ocx() { oci_json "$@" --region "$HOME_REGION"; }
 
 # List results come back as .data[] or .data.items[] depending on the command.
 items() { jq -c '(.data // []) | if type == "object" then (.items // []) else . end'; }
@@ -72,9 +99,9 @@ init_context() {
   if [ -f "$cache" ] && [ "$(cut -d' ' -f1 "$cache")" = "$TENANCY" ]; then
     HOME_REGION=$(cut -d' ' -f2 "$cache")
   else
-    HOME_REGION=$(oci iam region-subscription list --tenancy-id "$TENANCY" |
-      jq -r '[.data[] | select(.["is-home-region"])][0]["region-name"] // empty') ||
-      die "Can't reach OCI with profile [$OCI_PROFILE]. Check that 'oci iam region list' works."
+    # oci_json has already said what went wrong if this fails.
+    HOME_REGION=$(oci_json iam region-subscription list --tenancy-id "$TENANCY" |
+      jq -r '[.data[] | select(.["is-home-region"])][0]["region-name"] // empty') || exit 1
     [ -n "$HOME_REGION" ] || die "Couldn't find your home region."
     echo "$TENANCY $HOME_REGION" >"$cache"
   fi
@@ -101,7 +128,8 @@ ip_of() { ocx compute instance list-vnics --instance-id "$1" | items | jq -r '.[
 # Public IP of the running desktop, or nothing.
 instance_ip() {
   local found
-  found=$(find_instance)
+  # Callers run this inside $(...), where set -e doesn't apply: pass failures on by hand.
+  found=$(find_instance) || return 1
   case $found in *" RUNNING") ip_of "${found%% *}" ;; esac
 }
 
@@ -111,6 +139,40 @@ require_ip() {
 }
 
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+# Your public IPv4 address, as seen from the internet.
+my_ip() { curl -fsS --max-time 15 https://checkip.amazonaws.com | tr -d '[:space:]'; }
+
+# True for an IPv4 address or a range no wider than /16 in its canonical form (203.0.113.7,
+# 198.51.100.0/24; not 300.1.1.1, 010.0.0.1 or 198.51.100.7/24). Keep in step with variables.tf.
+valid_rdp_cidr() {
+  local addr=${1%/*} bits=32 a b c d
+  case $1 in */*) bits=${1#*/} ;; esac
+  grep -qE '^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$' <<<"$addr" || return 1
+  grep -qE '^[1-9][0-9]$' <<<"$bits" && [ "$bits" -ge 16 ] && [ "$bits" -le 32 ] || return 1
+  IFS=. read -r a b c d <<<"$addr"
+  [ "$a" -le 255 ] && [ "$b" -le 255 ] && [ "$c" -le 255 ] && [ "$d" -le 255 ] || return 1
+  # No address bits outside the prefix.
+  [ $(((a << 24 | b << 16 | c << 8 | d) & ((1 << (32 - bits)) - 1))) -eq 0 ]
+}
+
+# "me, 203.0.113.7,198.51.100.0/24" -> "<your IP>/32,203.0.113.7,198.51.100.0/24"; "none" -> "".
+expand_rdp_allow() {
+  local item out="" ip
+  [ "$1" = none ] && return 0
+  for item in $(tr ',' ' ' <<<"$1"); do
+    if [ "$item" = me ]; then
+      ip=$(my_ip) && [ -n "$ip" ] || die "Couldn't detect your public IP for '--rdp-allow me'."
+      item="$ip/32"
+    fi
+    # Same rules as Terraform: catch mistakes here instead of minutes later in the apply job.
+    valid_rdp_cidr "$item" ||
+      die "'$item' in --rdp-allow isn't an IPv4 address or a range of /16 or narrower (like 203.0.113.7 or 198.51.100.0/24)."
+    case ",$out," in *",$item,"*) ;; *) out="${out:+$out,}$item" ;; esac
+  done
+  [ -n "$out" ] || die "--rdp-allow needs IPs, 'me' or 'none'."
+  echo "$out"
+}
 
 find_stack() {
   ocx resource-manager stack list -c "$COMPARTMENT" --display-name "$STACK_NAME" \
@@ -158,16 +220,22 @@ plan_summary() {
 # ------------------------------------------------------------------ commands
 
 cmd_up() {
-  local email=${BOX_EMAIL:-} lock_ip=false keep_trying=false key=""
+  local email=${BOX_EMAIL:-} lock_ip=false keep_trying=false key="" rdp_allow="" rdp_allow_given=false
   while [ $# -gt 0 ]; do
     case $1 in
       --email) email=$2; shift 2 ;;
+      --rdp-allow) rdp_allow=${2:-}; rdp_allow_given=true; shift $(($# > 1 ? 2 : 1)) ;;
       --ssh-key) key=$2; shift 2 ;;
       --lock-ip) lock_ip=true; shift ;;
       --keep-trying) keep_trying=true; shift ;;
       *) die "Unknown option for 'up': $1" ;;
     esac
   done
+
+  # Check the allowlist before anything slow happens.
+  if [ "$rdp_allow_given" = true ]; then
+    rdp_allow=$(expand_rdp_allow "$rdp_allow") || exit 1
+  fi
 
   init_context
   log "Tenancy home region: $HOME_REGION"
@@ -196,7 +264,7 @@ cmd_up() {
 
   local cidr=0.0.0.0/0
   if [ "$lock_ip" = true ]; then
-    cidr="$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')/32" || die "Couldn't detect your public IP."
+    cidr="$(my_ip)/32" || die "Couldn't detect your public IP."
     log "SSH will only accept connections from $cidr (run './box up --lock-ip' again if your IP changes)"
   fi
 
@@ -209,17 +277,28 @@ cmd_up() {
   ad_count=$(ocx iam availability-domain list -c "$TENANCY" | items | jq 'length')
   [ "${ad_count:-0}" -gt 0 ] || die "Couldn't list availability domains in $HOME_REGION."
 
+  stack_id=$(find_stack)
+
+  # Direct Remote Desktop allowlist: the new one if given, otherwise whatever the stack has now,
+  # so a plain './box up' never closes (or opens) Remote Desktop by surprise.
+  if [ "$rdp_allow_given" = false ] && [ -n "$stack_id" ]; then
+    rdp_allow=$(ocx resource-manager stack get --stack-id "$stack_id" | jq -r '.data.variables.allowed_rdp_cidrs // empty')
+  fi
+  if [ -n "$rdp_allow" ]; then
+    log "Remote Desktop will also accept direct connections from: $rdp_allow"
+  fi
+
   local base_vars
   base_vars=$(jq -nc \
     --arg tenancy "$TENANCY" --arg region "$HOME_REGION" --arg compartment "$COMPARTMENT" \
     --arg key "$(cat "$key.pub")" --arg cidr "$cidr" --arg name "$INSTANCE_NAME" --arg email "$email" \
     --arg tz "${BOX_TIMEZONE:-}" --arg extra "${BOX_EXTRA_PACKAGES:-}" --arg office "${BOX_INSTALL_LIBREOFFICE:-}" \
-    --arg ubuntu "${BOX_UBUNTU_VERSION:-}" \
+    --arg ubuntu "${BOX_UBUNTU_VERSION:-}" --arg rdp "$rdp_allow" \
     '{tenancy_ocid: $tenancy, region: $region, compartment_ocid: $compartment,
-      ssh_public_key: $key, allowed_ssh_cidr: $cidr, instance_name: $name, budget_alert_email: $email,
+      ssh_public_key: $key, allowed_ssh_cidr: $cidr, allowed_rdp_cidrs: $rdp,
+      instance_name: $name, budget_alert_email: $email,
       timezone: $tz, extra_packages: $extra, install_libreoffice: $office, ubuntu_version: $ubuntu}
-     | with_entries(select(.value != ""))')
-  stack_id=$(find_stack)
+     | with_entries(select(.value != "" or .key == "allowed_rdp_cidrs"))')
 
   while true; do
     local ad=0
@@ -243,6 +322,9 @@ cmd_up() {
         require_ip
         log "Desktop is up at $IP. First-boot setup takes 15-25 minutes."
         log "Next: ./box connect"
+        if [ -n "$rdp_allow" ]; then
+          log "From $rdp_allow you can also point Remote Desktop straight at $IP (user ubuntu), no tunnel needed."
+        fi
         return 0
       fi
       [ -n "$job_id" ] || exit 1
@@ -464,6 +546,9 @@ Options for 'up':
   --lock-ip                 only accept SSH from your current public IP
   --keep-trying             if Oracle has no free capacity, retry every 10 minutes
   --ssh-key ~/.ssh/id_ed25519   use your own key (default: a new ~/.ssh/oci-linux-box)
+  --rdp-allow me,203.0.113.7    also accept Remote Desktop straight from these IPs/ranges
+                            (no tunnel); 'me' is your current IP, 'none' turns it off.
+                            Kept as it is when you leave it out.
 
 Environment: OCI_CLI_PROFILE, BOX_COMPARTMENT_OCID, BOX_INSTANCE_NAME, BOX_RDP_PORT,
              BOX_UBUNTU_VERSION (default: latest), BOX_TIMEZONE, BOX_EXTRA_PACKAGES,

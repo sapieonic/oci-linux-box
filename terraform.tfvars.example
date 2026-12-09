@@ -7,5 +7,6 @@ ssh_public_key = "ssh-ed25519 AAAA... you@laptop"
 
 # Optional
 # allowed_ssh_cidr   = "203.0.113.10/32"
+# allowed_rdp_cidrs  = "203.0.113.10, 198.51.100.0/24" # Remote Desktop without the SSH tunnel
 # budget_alert_email = "you@example.com"
 # extra_packages     = "gimp filezilla"

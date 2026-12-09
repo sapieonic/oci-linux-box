@@ -10,8 +10,9 @@ write_files:
       EXTRA_PACKAGES="${extra_packages}"
   - path: /usr/local/sbin/setup-desktop.sh
     permissions: "0755"
-    encoding: b64
-    content: ${setup_script_b64}
+    # gzip keeps user_data well under OCI's 32,000-byte metadata limit.
+    encoding: gz+b64
+    content: ${setup_script_gz_b64}
 
 runcmd:
   - [bash, -c, "/usr/local/sbin/setup-desktop.sh >> /var/log/desktop-setup.log 2>&1"]

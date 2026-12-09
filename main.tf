@@ -10,11 +10,17 @@ locals {
   ubuntu_version  = var.ubuntu_version != "latest" ? var.ubuntu_version : try(local.ubuntu_versions[length(local.ubuntu_versions) - 1], "none")
   ubuntu_images   = [for i in data.oci_core_images.ubuntu.images : i if i.operating_system_version == local.ubuntu_version]
 
+  # "203.0.113.10, 198.51.100.0/24" -> ["203.0.113.10/32", "198.51.100.0/24"]
+  rdp_cidrs = [
+    for s in split(",", var.allowed_rdp_cidrs) :
+    strcontains(trimspace(s), "/") ? trimspace(s) : "${trimspace(s)}/32" if trimspace(s) != ""
+  ]
+
   user_data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
     timezone            = var.timezone
     install_libreoffice = var.install_libreoffice
     extra_packages      = var.extra_packages
-    setup_script_b64    = filebase64("${path.module}/scripts/setup-desktop.sh")
+    setup_script_gz_b64 = base64gzip(file("${path.module}/scripts/setup-desktop.sh"))
   })
 }
 
@@ -65,7 +71,10 @@ resource "oci_core_route_table" "desktop" {
   }
 }
 
-# Only SSH is open. Remote desktop (3389) is reached through an SSH tunnel.
+# SSH is open (key login only). Remote desktop (3389) is reached through an SSH tunnel, and
+# directly only from the addresses in allowed_rdp_cidrs. The VM's own firewall lets 3389 in
+# (setup-desktop.sh), so this list alone decides who gets through, and changing it never
+# touches the VM.
 resource "oci_core_security_list" "desktop" {
   compartment_id = local.compartment_id
   vcn_id         = oci_core_vcn.desktop.id
@@ -83,6 +92,19 @@ resource "oci_core_security_list" "desktop" {
     tcp_options {
       min = 22
       max = 22
+    }
+  }
+
+  dynamic "ingress_security_rules" {
+    for_each = local.rdp_cidrs
+    content {
+      description = "Remote Desktop"
+      source      = ingress_security_rules.value
+      protocol    = "6"
+      tcp_options {
+        min = 3389
+        max = 3389
+      }
     }
   }
 

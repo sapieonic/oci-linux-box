@@ -61,6 +61,53 @@ run MOCK_SUCCEED_AT=1 BOX_UBUNTU_VERSION=24.04 -- up
 expect_status "exits 0" 0
 [ "$(last_vars create | jq -r .ubuntu_version)" = 24.04 ] && ok "passes ubuntu_version" || bad "passes ubuntu_version"
 
+echo "up: direct Remote Desktop allowlist"
+printf '#!/bin/bash\necho 198.51.100.23\n' >"$WORK/bin/curl"
+chmod +x "$WORK/bin/curl"
+reset_state
+run MOCK_SUCCEED_AT=1 -- up
+[ "$(last_vars create | jq -r .allowed_rdp_cidrs)" = "" ] && ok "off unless asked" || bad "off unless asked"
+expect_no_out "no direct-connect hint when off" "straight at"
+reset_state
+run MOCK_SUCCEED_AT=1 -- up --rdp-allow "me, 203.0.113.7,192.0.2.0/24,me"
+expect_status "--rdp-allow: exits 0" 0
+[ "$(last_vars create | jq -r .allowed_rdp_cidrs)" = "198.51.100.23/32,203.0.113.7,192.0.2.0/24" ] &&
+  ok "--rdp-allow: 'me' becomes your IP, the rest pass through" || bad "--rdp-allow: 'me' becomes your IP, the rest pass through"
+expect_out "--rdp-allow: says where to connect" "point Remote Desktop straight at 203.0.113.5"
+run MOCK_SUCCEED_AT=1 MOCK_STACK_RDP=203.0.113.7 -- up
+[ "$(last_vars update | jq -r .allowed_rdp_cidrs)" = 203.0.113.7 ] && ok "plain up keeps the stack's allowlist" || bad "plain up keeps the stack's allowlist"
+run MOCK_SUCCEED_AT=1 MOCK_STACK_RDP=203.0.113.7 -- up --rdp-allow none
+# Sent as "" rather than left out, so the stack's old list can't survive the update.
+[ "$(last_vars update | jq -c '{v: .allowed_rdp_cidrs}')" = '{"v":""}' ] && ok "'none' turns it off" || bad "'none' turns it off"
+run MOCK_SUCCEED_AT=1 -- up --rdp-allow 203.0.113.7,example.com
+expect_status "bad entry: exits 1" 1
+expect_out "bad entry: names it" "'example.com' in --rdp-allow"
+for b in 999.1.1.1 1.2.3.4/33 10.0.0.0/8 010.0.0.1 203.0.113.7/24 198.51.100.0/024; do
+  reset_state
+  run MOCK_SUCCEED_AT=1 -- up --rdp-allow "$b"
+  if [ "$STATUS" = 1 ] && [ ! -s "$WORK/calls.log" ]; then ok "rejects '$b' before calling OCI"; else bad "rejects '$b' before calling OCI"; fi
+done
+run MOCK_SUCCEED_AT=1 -- up --rdp-allow ""
+expect_status "empty --rdp-allow: exits 1" 1
+expect_out "empty --rdp-allow: says what it needs" "needs IPs, 'me' or 'none'"
+rm -f "$WORK/bin/curl"
+
+echo "OCI CLI errors"
+printf '#!/bin/bash\necho "ERROR: This CLI session has expired, so it cannot currently be used to run commands"\necho "Abort: " >&2\nexit 1\n' >"$WORK/bin/oci"
+run -- connect
+expect_status "expired login: exits 1" 1
+expect_out "expired login: says so" "Your OCI login for profile [DEFAULT] has expired"
+expect_out "expired login: says how to log in" "oci session authenticate --profile-name DEFAULT"
+expect_no_out "expired login: no jq error" "parse error"
+expect_no_out "expired login: no second error" "No running desktop"
+expect_no_out "expired login: hides the CLI's Abort" "Abort:"
+printf '#!/bin/bash\necho "{\\"code\\": \\"NotAuthorizedOrNotFound\\"}" >&2\nexit 1\n' >"$WORK/bin/oci"
+run -- status
+expect_status "service error: exits 1" 1
+expect_out "service error: shows OCI's error" "NotAuthorizedOrNotFound"
+expect_out "service error: names the command" "The OCI command 'oci compute instance ...' failed"
+cp "$ROOT/tests/mock-oci" "$WORK/bin/oci"
+
 echo "up: every availability domain full"
 reset_state
 run MOCK_SUCCEED_AT=99 -- up
