@@ -20,11 +20,14 @@ OUT=""
 STATUS=0
 
 # run [VAR=value ...] -- box arguments. Clean environment, fake HOME, fake oci first on PATH.
+# BOX_CONF points at a missing file unless a test sets one, so a team copy's own box.conf
+# (like the intern repo's VPN lock) doesn't change what the other tests see.
 run() {
   local vars=()
   while [ "$1" != -- ]; do vars+=("$1"); shift; done
   shift
-  OUT=$(env -i PATH="$WORK/bin:$PATH" HOME="$WORK/home" TERM=dumb ${vars[@]+"${vars[@]}"} \
+  OUT=$(env -i PATH="$WORK/bin:$PATH" HOME="$WORK/home" TERM=dumb BOX_CONF="$WORK/no-box.conf" \
+    ${vars[@]+"${vars[@]}"} \
     "$BOX_BASH" "$ROOT/box" "$@" </dev/null 2>&1)
   STATUS=$?
 }
