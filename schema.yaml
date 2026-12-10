@@ -1,6 +1,6 @@
 # Form shown by OCI Resource Manager when someone creates a stack from this zip.
 title: "Team Ubuntu desktop (Always Free)"
-description: "Ubuntu 24.04 GNOME desktop on an Ampere A1 VM with Chrome, Claude Desktop, VLC, Python 3.12, Node 24 and LibreOffice. Reach it with Remote Desktop over an SSH tunnel, or directly from IPs you allow."
+description: "Ubuntu GNOME desktop (the newest release Oracle offers for Ampere A1) with Chrome, Claude Desktop, VLC, Python, Node 24 and LibreOffice. Reach it with Remote Desktop over an SSH tunnel, or directly from IPs you allow."
 schemaVersion: 1.1.0
 version: "20261209"
 locale: "en"

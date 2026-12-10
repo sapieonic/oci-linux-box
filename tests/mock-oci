@@ -7,6 +7,7 @@
 #   MOCK_LOG         text of failed job logs (default: an "Out of host capacity" error)
 #   MOCK_LOG_FILE    file whose contents are returned as the job log (wins over MOCK_LOG)
 #   MOCK_PLAN_STATE  lifecycle state of plan jobs (default SUCCEEDED)
+#   MOCK_PLAN_START  "fail": plan jobs can't be started
 #   MOCK_VM_STATE    VM lifecycle state, or "none" for no VM (default RUNNING)
 #   MOCK_STACK_RDP   allowed_rdp_cidrs the existing stack already has (default none)
 #   MOCK_STACK_OCPUS, MOCK_STACK_MEMORY  ocpus / memory_in_gbs the existing stack has (default none)
@@ -38,6 +39,7 @@ case "$1 $2 $3" in
     [ "$n" -ge "${MOCK_SUCCEED_AT:-3}" ] && state=SUCCEEDED
     printf '{"data":{"id":"job%s","lifecycle-state":"%s"}}\n' "$n" "$state" ;;
   "resource-manager job create-plan-job")
+    [ "${MOCK_PLAN_START:-}" = fail ] && { echo '{"code": "TooManyRequests"}' >&2; exit 1; }
     case "$*" in *execution-plan-strategy*) echo "mock: plan jobs take no execution plan strategy" >&2; exit 2 ;; esac
     printf '{"data":{"id":"jobP","lifecycle-state":"%s"}}\n' "${MOCK_PLAN_STATE:-SUCCEEDED}" ;;
   "resource-manager job create-destroy-job") echo '{"data":{"id":"jobD","lifecycle-state":"SUCCEEDED"}}' ;;

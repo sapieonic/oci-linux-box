@@ -39,17 +39,34 @@ die() {
 need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is not installed. $2"; }
 
 # Value of KEY=value in box.conf (no quotes needed; # starts a comment line). Empty if not set.
-conf_value() {
+# Settings box.conf may hold.
+CONF_KEYS="ALLOW_ONLY_FROM"
+
+# "KEY<TAB>value" for every setting in box.conf: comments (whole-line or after the value), blank
+# lines, quotes, Windows line endings and a byte-order mark are dropped.
+conf_entries() {
   [ -f "$BOX_CONF" ] || return 0
-  awk -v key="$1" -F= '
-    /^[ \t]*#/ { next }
-    { k = $1; gsub(/[ \t]/, "", k) }
-    k == key { v = substr($0, index($0, "=") + 1); gsub(/^[ \t"]+|[ \t"\r]+$/, "", v); print v; exit }' "$BOX_CONF"
+  awk -v bom="$(printf '\357\273\277')" '
+    NR == 1 && index($0, bom) == 1 { $0 = substr($0, 4) }
+    { sub(/\r$/, "") }
+    /^[ \t]*(#|$)/ { next }
+    {
+      k = $0; sub(/=.*/, "", k); gsub(/[ \t]/, "", k)
+      v = index($0, "=") ? substr($0, index($0, "=") + 1) : ""
+      sub(/[ \t]+#.*$/, "", v); gsub(/^[ \t"]+|[ \t"]+$/, "", v)
+      print k "\t" v
+    }' "$BOX_CONF"
 }
+
+conf_value() { conf_entries | awk -F'\t' -v key="$1" '$1 == key { print $2; exit }'; }
 
 # ALLOW_ONLY_FROM in box.conf: the one IP or range (the company VPN) that may reach the desktop,
 # for SSH and Remote Desktop alike. When it is set, --rdp-allow and --lock-ip are refused.
 load_conf() {
+  local k
+  for k in $(conf_entries | cut -f1); do
+    case " $CONF_KEYS " in *" $k "*) ;; *) warn "Ignoring '$k' in $BOX_CONF: box only knows $CONF_KEYS (names are case-sensitive)." ;; esac
+  done
   ALLOW_ONLY_FROM=$(conf_value ALLOW_ONLY_FROM)
   [ -z "$ALLOW_ONLY_FROM" ] || valid_rdp_cidr "$ALLOW_ONLY_FROM" ||
     die "ALLOW_ONLY_FROM in $BOX_CONF isn't an IPv4 address or a range of /16 or narrower (like 203.0.113.7 or 198.51.100.0/24)."
@@ -98,6 +115,13 @@ login_expired() {
 
    Browser logins last about an hour. For a login that doesn't expire, set up an API key
    with 'oci setup config'. To use another profile, set OCI_CLI_PROFILE."
+}
+
+# Browser logins last about an hour. Long waits (--keep-trying) extend them before each retry;
+# a login past its maximum age can't be extended and stops with the usual "expired" message.
+refresh_login() {
+  [ "${OCI_CLI_AUTH:-}" = security_token ] || return 0
+  oci session refresh --profile "$OCI_PROFILE" </dev/null >/dev/null 2>&1 || true
 }
 
 # Run the OCI CLI and pass its JSON through. When it prints something that isn't JSON
@@ -325,12 +349,12 @@ cmd_up() {
   local cores="" memory="" yes=false
   while [ $# -gt 0 ]; do
     case $1 in
-      --email) email=$2; shift 2 ;;
+      --email) email=${2:-}; [ -n "$email" ] || die "--email needs an address."; shift 2 ;;
       --cores) cores=${2:-}; [ -n "$cores" ] || die "--cores takes 1 to 4."; shift 2 ;;
       --memory) memory=${2:-}; [ -n "$memory" ] || die "--memory takes a whole number of GB from 6 to 24."; shift 2 ;;
       --yes) yes=true; shift ;;
       --rdp-allow) rdp_allow=${2:-}; rdp_allow_given=true; shift $(($# > 1 ? 2 : 1)) ;;
-      --ssh-key) key=$2; shift 2 ;;
+      --ssh-key) key=${2:-}; [ -n "$key" ] || die "--ssh-key needs a key file."; shift 2 ;;
       --lock-ip) lock_ip=true; shift ;;
       --keep-trying) keep_trying=true; shift ;;
       *) die "Unknown option for 'up': $1" ;;
@@ -416,6 +440,7 @@ cmd_up() {
     now_size=$(desktop_size "$stack_vars" "" "")
     if [ "$size" != "$now_size" ]; then
       log "Resizing the desktop from $(size_text "$now_size") to $(size_text "$size")."
+      warn_over_free "$size"
       if [ "$yes" = false ]; then
         warn "Oracle restarts the desktop to resize it (a few minutes). Your files and installed apps stay;"
         warn "apps open on the desktop are closed, and unsaved work in them is lost."
@@ -424,7 +449,7 @@ cmd_up() {
     fi
   fi
   log "Desktop size: $(size_text "$size")"
-  warn_over_free "$size"
+  [ "$size" != "${now_size:-}" ] && [ -n "$stack_id" ] || warn_over_free "$size"
 
   local base_vars
   base_vars=$(jq -nc \
@@ -484,6 +509,7 @@ cmd_up() {
       die "No free capacity anywhere in $HOME_REGION right now. Try again later, or run './box up --keep-trying' to retry every 10 minutes."
     log "All availability domains are full. Retrying in 10 minutes (Ctrl+C to stop)..."
     sleep 600
+    refresh_login
   done
 }
 
@@ -548,7 +574,17 @@ cmd_connect() {
     log "You sign in twice: first in the Remote Desktop prompt, then on the Ubuntu login screen. Same user and password."
   case "$(uname -s)" in
     Darwin) open "$rdp" 2>/dev/null || warn "Install 'Windows App' from the App Store, then open $rdp" ;;
-    Linux) xdg-open "$rdp" >/dev/null 2>&1 || warn "Open Remmina and connect to localhost:$RDP_PORT" ;;
+    Linux)
+      if grep -qi microsoft /proc/version 2>/dev/null; then
+        # WSL: Windows reaches this tunnel at localhost too; its Remote Desktop app needs no settings.
+        if command -v mstsc.exe >/dev/null 2>&1; then
+          (mstsc.exe /v:"localhost:$RDP_PORT" >/dev/null 2>&1 &)
+        else
+          warn "In Windows, open Remote Desktop Connection and connect to localhost:$RDP_PORT"
+        fi
+      else
+        xdg-open "$rdp" >/dev/null 2>&1 || warn "Open Remmina and connect to localhost:$RDP_PORT"
+      fi ;;
     MINGW* | MSYS* | CYGWIN*) mstsc "$(cygpath -w "$rdp")" & ;;
   esac
   log "Keep this window open while you use the desktop. Press Ctrl+C to disconnect."
@@ -578,6 +614,19 @@ cmd_ssh() {
   exec ssh "${SSH_OPTS[@]}" "ubuntu@$IP" "$@"
 }
 
+# After 'plan --cores/--memory': give the stack its own variables back (once).
+PLAN_RESTORE=""
+PLAN_RESTORE_SIZE=""
+restore_plan_vars() {
+  [ -n "$PLAN_RESTORE" ] || return 0
+  local stack_id=${PLAN_RESTORE%% *} vars=${PLAN_RESTORE#* }
+  PLAN_RESTORE=""
+  oci_json resource-manager stack update --region "$HOME_REGION" --stack-id "$stack_id" --variables "$vars" \
+    --force --wait-for-state ACTIVE >/dev/null 2>&1 ||
+    warn "Couldn't put the desktop size back on the stack. Before your next plain './box up', run:
+     ./box up --cores $(jq -r '.ocpus' <<<"$PLAN_RESTORE_SIZE") --memory $(jq -r '.memory_in_gbs' <<<"$PLAN_RESTORE_SIZE")"
+}
+
 cmd_plan() {
   local cores="" memory=""
   while [ $# -gt 0 ]; do
@@ -604,6 +653,13 @@ cmd_plan() {
   keep=$(jq -c --argjson s "$now_size" '. + $s' <<<"$stack_vars")
   want=$(jq -c --argjson s "$size" '. + $s' <<<"$stack_vars")
   build_zip "$zip"
+  if [ "$want" != "$keep" ]; then
+    # Put the real size back however this ends: plan failure, Ctrl+C or an expired login.
+    PLAN_RESTORE="$stack_id $keep"
+    PLAN_RESTORE_SIZE=$now_size
+    trap restore_plan_vars EXIT
+    trap 'exit 130' INT TERM
+  fi
   if [ "$want" = "$stack_vars" ]; then
     log "Uploading your local Terraform to the stack (its variables stay as they are)"
     ocx resource-manager stack update --stack-id "$stack_id" --config-source "$zip" \
@@ -619,10 +675,7 @@ cmd_plan() {
   log "Planning (1-2 minutes). Nothing on the desktop changes..."
   local planned=true
   job_id=$(run_job plan "$stack_id") || planned=false
-  if [ "$want" != "$keep" ]; then
-    ocx resource-manager stack update --stack-id "$stack_id" --variables "$keep" \
-      --force --wait-for-state ACTIVE >/dev/null
-  fi
+  restore_plan_vars
   if [ "$planned" = false ]; then
     [ -n "$job_id" ] || exit 1
     job_log "$job_id" | tail -n 30 >&2

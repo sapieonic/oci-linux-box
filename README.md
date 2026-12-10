@@ -21,7 +21,9 @@ Node.js 24, LibreOffice, Git, build tools and the usual command-line utilities.
    Oracle stops reclaiming VMs it thinks are idle, which a desktop often looks like.
 3. **Set up the OCI CLI** so `oci iam region list` works: `oci setup config` (API key) or
    `oci session authenticate` (browser login). Also have `jq` installed.
-   On Windows, run everything below from Git Bash or WSL.
+   On Windows, run everything below from WSL (Ubuntu), with `jq` and `zip` installed there;
+   `./box connect` then opens Windows' own Remote Desktop app. Git Bash may work but is untested
+   and needs `zip` or `python3`.
 
 ## Create the desktop
 
@@ -39,7 +41,9 @@ That's it. `box` uses the OCI CLI to:
 - if Oracle has no free ARM machines in one availability domain, try the next one.
 
 Free ARM capacity is often short in busy regions. If every availability domain is full, run
-`./box up --keep-trying` and it retries every 10 minutes until it gets a machine.
+`./box up --keep-trying` and it retries every 10 minutes until it gets a machine. With a browser
+login it refreshes the login before each retry; once the login reaches its maximum age it stops,
+and you log in again and re-run the command.
 
 Useful options: `--cores 2 --memory 12` (see [Desktop size](#desktop-size)),
 `--email you@example.com`, `--lock-ip` (only your current IP can reach SSH),

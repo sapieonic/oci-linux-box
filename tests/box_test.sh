@@ -123,7 +123,7 @@ run MOCK_SUCCEED_AT=1 -- up --cores 2 --memory 12 --yes
 expect_status "resize with --yes: exits 0" 0
 [ "$(last_vars update | jq -c '{ocpus, memory_in_gbs}')" = '{"ocpus":"2","memory_in_gbs":"12"}' ] &&
   ok "resize: sends the new size" || bad "resize: sends the new size"
-for b in "--cores 5" "--cores 0" "--memory 4" "--memory 25" "--memory 12.5" "--cores"; do
+for b in "--cores 5" "--cores 0" "--memory 4" "--memory 25" "--memory 12.5" "--cores" "--email" "--ssh-key"; do
   reset_state
   # shellcheck disable=SC2086 # split on purpose
   run MOCK_SUCCEED_AT=1 -- up $b
@@ -156,6 +156,14 @@ expect_out "reminds at the end" "Reminder: this desktop's size is billed for eve
 reset_state
 run MOCK_SUCCEED_AT=1 -- up --cores 4 --memory 24
 expect_out "4/24: about \$27 all month, free for 375 hours" "every hour past 375 a month that"
+
+reset_state; touch "$WORK/stack"
+run MOCK_SUCCEED_AT=1 MOCK_STACK_OCPUS=2 MOCK_STACK_MEMORY=12 -- up --cores 4 --memory 24
+charges=$(grep -n "EXTRA CHARGES" <<<"$OUT" | head -1 | cut -d: -f1)
+question=$(grep -n "Continue?" <<<"$OUT" | head -1 | cut -d: -f1)
+[ -n "$charges" ] && [ -n "$question" ] && [ "$charges" -lt "$question" ] &&
+  ok "resize to a billed size: cost shows before the question" || bad "resize to a billed size: cost shows before the question"
+[ "$(grep -c "EXTRA CHARGES" <<<"$OUT")" = 1 ] && ok "resize: warns once" || bad "resize: warns once"
 
 echo "box.conf: company VPN only"
 printf '#!/bin/bash\necho 203.0.113.9\n' >"$WORK/bin/curl"
@@ -191,6 +199,10 @@ expect_out "bad ALLOW_ONLY_FROM: says so" "ALLOW_ONLY_FROM in"
 printf 'ALLOW_ONLY_FROM=198.51.0.0/16\n' >"$WORK/box.conf"
 run BOX_CONF="$WORK/box.conf" -- ssh true
 expect_no_out "range: an IP inside it counts as on the VPN" "not on the company VPN"
+printf '\357\273\277ALLOW_ONLY_FROM="198.51.100.23"   # office VPN\r\nallow_only_from=1.2.3.4\r\n' >"$WORK/box.conf"
+run BOX_CONF="$WORK/box.conf" -- ssh true
+expect_no_out "byte-order mark, quotes, comment, CRLF: still read" "not on the company VPN"
+expect_out "unknown or lowercase setting: warns" "Ignoring 'allow_only_from'"
 rm -f "$WORK/bin/curl" "$WORK/bin/ssh" "$WORK/box.conf"
 
 echo "OCI CLI errors"
@@ -256,6 +268,10 @@ expect_out "plan --cores: says it previews" "Previewing 2 cores and 12 GB (now 4
 [ "$(grep -c 'stack update' "$WORK/calls.log")" = 2 ] && ok "plan --cores: puts the size back" || bad "plan --cores: puts the size back"
 [ "$(last_vars update | jq -r .ocpus)" = 4 ] && ok "plan --cores: stack ends at its old size" || bad "plan --cores: stack ends at its old size"
 expect_out "plan --cores: points to the matching up" "'./box up --cores 2 --memory 12' applies this plan"
+rm -f "$WORK/calls.log"
+run MOCK_PLAN_START=fail -- plan --cores 2 --memory 12
+expect_status "plan --cores, job can't start: exits 1" 1
+[ "$(last_vars update | jq -r .ocpus)" = 4 ] && ok "plan --cores, job can't start: still puts the size back" || bad "plan --cores, job can't start: still puts the size back"
 run MOCK_PLAN_STATE=FAILED MOCK_LOG_FILE="$ROOT/tests/fixtures/plan-no-changes.log" -- plan --cores 2
 [ "$(last_vars update | jq -r .ocpus)" = 4 ] && ok "failed plan --cores: still puts the size back" || bad "failed plan --cores: still puts the size back"
 
