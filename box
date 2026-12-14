@@ -249,15 +249,28 @@ find_stack() {
 }
 
 # Desktop size to send to the stack, as {"ocpus": "2", "memory_in_gbs": "12"}: --cores/--memory
-# ($2/$3) when given, otherwise what the stack ($1, its variables as JSON) already has. Stacks made
-# before the default became 2 cores/12 GB have no size set and run 4/24, so that is what they keep.
-# With no stack and nothing given it is {} and Terraform's defaults apply.
+# ($2/$3) when given, otherwise what the stack ($1, its variables as JSON, from stack_vars_of)
+# already has. A new desktop gets 2 cores/12 GB, written into the stack so later runs know it. A
+# stack with no size whose VM couldn't be read is from before the 2/12 default: it runs 4/24.
 desktop_size() {
   jq -nc --arg s "$1" --arg c "$2" --arg m "$3" '
     (if $s == "" then null else ($s | fromjson) end) as $s
-    | def pick($given; $key; $old): if $given != "" then $given elif $s == null then null else ($s[$key] // $old | tostring) end;
-    {ocpus: pick($c; "ocpus"; 4), memory_in_gbs: pick($m; "memory_in_gbs"; 24)}
-    | with_entries(select(.value != null))'
+    | def pick($given; $key; $new; $old): if $given != "" then $given elif $s == null then $new else ($s[$key] // $old | tostring) end;
+    {ocpus: pick($c; "ocpus"; "2"; 4), memory_in_gbs: pick($m; "memory_in_gbs"; "12"; 24)}'
+}
+
+# The stack's variables as JSON. A stack without its size (made before 9 December 2026, or by a box
+# that didn't write it in) gets the VM's real size filled in, so nothing resizes by surprise.
+stack_vars_of() {
+  local vars real
+  vars=$(ocx resource-manager stack get --stack-id "$1" | jq -c '.data.variables // {}') || return 1
+  if ! jq -e 'has("ocpus") and has("memory_in_gbs")' <<<"$vars" >/dev/null; then
+    real=$(ocx compute instance list -c "$COMPARTMENT" --display-name "$INSTANCE_NAME" --all | items |
+      jq -c '([.[] | select(.["lifecycle-state"] != "TERMINATED")][0]["shape-config"] // {})
+        | {ocpus, memory_in_gbs: .["memory-in-gbs"]} | map_values(select(. != null) | floor | tostring)') || return 1
+    vars=$(jq -c --argjson real "$real" '$real + .' <<<"$vars")
+  fi
+  echo "$vars"
 }
 
 size_text() { jq -r '"\(.ocpus // "2") cores and \(.memory_in_gbs // "12") GB"' <<<"$1"; }
@@ -418,7 +431,7 @@ cmd_up() {
 
   local stack_vars=""
   if [ -n "$stack_id" ]; then
-    stack_vars=$(ocx resource-manager stack get --stack-id "$stack_id" | jq -c '.data.variables // {}')
+    stack_vars=$(stack_vars_of "$stack_id")
   fi
 
   # Direct Remote Desktop allowlist: the company VPN when box.conf sets it; otherwise the new one if
@@ -644,10 +657,10 @@ cmd_plan() {
   [ -n "$stack_id" ] || die "No stack named '$STACK_NAME' in $HOME_REGION yet. Run './box up' to create the desktop."
 
   # Plan against the Terraform in this folder, with the variables the stack already has. Stacks
-  # made before the 2-core default get their real size (4/24) written in, so the plan doesn't show
-  # a resize that './box up' wouldn't make. --cores/--memory are planned, then put back.
+  # without a size get their VM's real size written in, so the plan doesn't show a resize that
+  # './box up' wouldn't make. --cores/--memory are planned, then put back.
   local stack_vars keep want now_size size
-  stack_vars=$(ocx resource-manager stack get --stack-id "$stack_id" | jq -c '.data.variables // {}')
+  stack_vars=$(stack_vars_of "$stack_id")
   now_size=$(desktop_size "$stack_vars" "" "")
   size=$(desktop_size "$stack_vars" "$cores" "$memory")
   keep=$(jq -c --argjson s "$now_size" '. + $s' <<<"$stack_vars")
