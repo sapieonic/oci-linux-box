@@ -11,6 +11,7 @@
 #   MOCK_VM_STATE    VM lifecycle state, or "none" for no VM (default RUNNING)
 #   MOCK_STACK_RDP   allowed_rdp_cidrs the existing stack already has (default none)
 #   MOCK_STACK_OCPUS, MOCK_STACK_MEMORY  ocpus / memory_in_gbs the existing stack has (default none)
+#   MOCK_VM_OCPUS, MOCK_VM_MEMORY  the VM's real size, in its shape-config (default: no shape-config)
 
 M=$(cd "$(dirname "$0")/.." && pwd)
 echo "oci $*" >>"$M/calls.log"
@@ -53,7 +54,9 @@ case "$1 $2 $3" in
     if [ "${MOCK_VM_STATE:-RUNNING}" = none ]; then
       echo '{"data":[]}'
     else
-      printf '{"data":[{"id":"ocid.inst1","lifecycle-state":"%s"}]}\n' "${MOCK_VM_STATE:-RUNNING}"
+      jq -nc --arg state "${MOCK_VM_STATE:-RUNNING}" --arg c "${MOCK_VM_OCPUS:-}" --arg m "${MOCK_VM_MEMORY:-}" \
+        '{data: [{id: "ocid.inst1", "lifecycle-state": $state}
+          + (if $c == "" then {} else {"shape-config": {ocpus: ($c | tonumber), "memory-in-gbs": ($m | tonumber)}} end)]}'
     fi ;;
   "compute instance list-vnics") echo '{"data":[{"public-ip":"203.0.113.5"}]}' ;;
   *) echo "mock-oci: unhandled call: $*" >&2; exit 9 ;;

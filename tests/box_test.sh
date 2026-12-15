@@ -98,8 +98,8 @@ rm -f "$WORK/bin/curl"
 echo "up: desktop size"
 reset_state
 run MOCK_SUCCEED_AT=1 -- up
-[ "$(last_vars create | jq 'has("ocpus") or has("memory_in_gbs")')" = false ] &&
-  ok "new desktop: leaves the size to Terraform (2/12)" || bad "new desktop: leaves the size to Terraform (2/12)"
+[ "$(last_vars create | jq -c '{ocpus, memory_in_gbs}')" = '{"ocpus":"2","memory_in_gbs":"12"}' ] &&
+  ok "new desktop: writes 2/12 into the stack" || bad "new desktop: writes 2/12 into the stack"
 expect_out "new desktop: says the size" "Desktop size: 2 cores and 12 GB"
 expect_no_out "new desktop: no cost warning" "more than Oracle's Always Free"
 reset_state
@@ -112,6 +112,10 @@ run MOCK_SUCCEED_AT=1 -- up
 [ "$(last_vars update | jq -c '{ocpus, memory_in_gbs}')" = '{"ocpus":"4","memory_in_gbs":"24"}' ] &&
   ok "old stack with no size: keeps 4/24" || bad "old stack with no size: keeps 4/24"
 expect_out "old stack with no size: warns about cost" "./box up --cores 2 --memory 12"
+run MOCK_SUCCEED_AT=1 MOCK_VM_OCPUS=2 MOCK_VM_MEMORY=12 -- up
+[ "$(last_vars update | jq -c '{ocpus, memory_in_gbs}')" = '{"ocpus":"2","memory_in_gbs":"12"}' ] &&
+  ok "stack with no size: keeps the VM's real size" || bad "stack with no size: keeps the VM's real size"
+expect_no_out "stack with no size, VM 2/12: no cost warning" "more than Oracle's Always Free"
 run MOCK_SUCCEED_AT=1 MOCK_STACK_OCPUS=2 MOCK_STACK_MEMORY=12 -- up
 [ "$(last_vars update | jq -c '{ocpus, memory_in_gbs}')" = '{"ocpus":"2","memory_in_gbs":"12"}' ] &&
   ok "plain up keeps the stack's size" || bad "plain up keeps the stack's size"
